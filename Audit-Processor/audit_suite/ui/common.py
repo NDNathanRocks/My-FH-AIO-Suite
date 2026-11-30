@@ -45,10 +45,17 @@ def cached_upload(cache_key: str) -> MemoryUpload | None:
     return st.session_state.get("upload_cache", {}).get(cache_key)
 
 
-def clear_uploaded_data() -> None:
-    """Forget every upload, parsed table and result held for this browser session."""
+def clear_uploaded_data(include_file_fresh: bool = False) -> None:
+    """Forget every upload, parsed table and result held for this browser session.
+
+    File Fresh work is kept unless ``include_file_fresh`` (it hands data to the audits,
+    and the audits page clears its own uploads when the selection changes).
+    """
     for key in ("upload_cache", "run_config", "audit_results", "employee_details_data", "hr_result"):
         st.session_state.pop(key, None)
+    if include_file_fresh:
+        from .file_fresh_page import clear_file_fresh_data
+        clear_file_fresh_data()
     st.cache_data.clear()
 
 

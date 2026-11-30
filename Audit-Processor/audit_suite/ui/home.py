@@ -7,6 +7,10 @@ from .common import apply_styles, clear_uploaded_data, hero
 def page():
     apply_styles()
     hero("⚡ Audit Prepper", f"Excel audit and HR data-processing tools · v{__version__}")
+    with st.container(border=True):
+        st.markdown("### ✨ File Fresh · start here")
+        st.caption("Messy Excel/CSV in, tidy table out. Finds the header row, keeps the columns you need, cleans blanks, spaces and duplicates, then exports or sends the result straight to an audit or the HR Data Toolbox.")
+        st.page_link(st.session_state["_pages"]["fresh"], label="Open File Fresh →", icon="✨")
     left, right = st.columns(2, gap="medium")
     with left.container(border=True):
         st.markdown("### Kronos audits")
@@ -21,5 +25,5 @@ def page():
                  "Outlook draft attachments are written to a private temp folder and deleted once Outlook saves the draft. "
                  "Parsed reference tables are cached in memory for up to one hour.")
         if st.button("Clear all uploaded data now"):
-            clear_uploaded_data()
+            clear_uploaded_data(include_file_fresh=True)
             st.success("Uploaded data and results cleared.")

@@ -1,8 +1,9 @@
 # Audit Prepper (with HR Data Toolbox)
 
-One local Streamlit app with three pages:
+One local Streamlit app with four pages:
 
 - **Home** – pick a tool; clear all uploaded data.
+- **File Fresh** – the front door: upload one or many messy Excel/CSV files, confirm where the table starts (click the header row), choose/rename/reorder columns, quick-clean (blank rows/columns, extra spaces, repeated headers, duplicates, find & replace), then export XLSX/CSV (single, ZIP, or Quick Combine) or send the result straight to an audit or the HR Data Toolbox. Cleanup choices can be saved and reloaded as a recipe (`.json`).
 - **Kronos audits** – guided 3-step flow (select → upload & configure → review & run) for: 43/843 on GRTW, GRTW shift mismatch, OT work rule with 5.2 LCT, Unprocessed TORs, Casuals with LOA 1##.1, Negative accrual bank, NBA OC > 72 h, CTO/OTO/STO cascade to LOA, and PC Portfolio Enrichment Only. Optional Outlook drafts.
 - **HR Data Toolbox** – enrich a working Excel/CSV file from any number of lookup files (merged from the former `HR Data Toolbox Web v1.3` app, removed in favour of this page; same rules and output).
 
@@ -43,6 +44,7 @@ audit_suite/common/       text helpers, upload validation/reading, Excel writers
 audit_suite/audits/       rules, leave cascade, registry, runner
 audit_suite/portfolio.py  PC Portfolio matching
 audit_suite/outlook_drafts.py, audit_suite/hr_toolbox/engine.py
+audit_suite/file_fresh/   File Fresh logic: table (header guess), cleaning (recipe), combine, export, handoff
 audit_suite/ui/           Streamlit pages
 tests/                    pytest, synthetic fixtures only
 ```

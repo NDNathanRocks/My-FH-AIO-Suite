@@ -19,6 +19,7 @@ Source of truth: `PROMPT.MD`. Status legend: [x] done · [~] partial · [ ] open
 - [x] Stage 2 – Outlook-Export: core module, manifest + reconciliation + retry, safe migration, tests.
 - [x] Stage 3 – RFP: regression tests for transformations, safe fixes only.
 - [x] Stage 4 – Macro-Vision + per-project READMEs + final validation sweep.
+- [x] Stage 5 – Audit-Processor: **File Fresh** page (core cleanup, recipes, batch/combine, audit + HR handoff). Tests: `test_file_fresh.py`, `test_file_fresh_ui.py`; browser-checked with Playwright (upload → pick header → clean → ZIP → HR handoff).
 
 ## Feature-parity checklist (HR Data Toolbox → Audit-Processor)
 
@@ -73,7 +74,13 @@ Differences: shared header styling, formula-like text kept as text, per-tool iso
 - **D4 – done.** Vendor sheets put `Total` under Notes (Excel B) and the count under Invoice #. The old check read the Invoice # cell, so without the blank padding rows the footer would have produced an RFP for invoice "4" (proven by test). Now any `Total` left of Invoice # ends the sheet.
 - **D5 – done.** Blank HA check numbers are empty, never `nan`.
 
+## Known issues
+
+- `tests/test_parity_audits.py::test_findings_identical_to_legacy` fails on a clean checkout (before File Fresh); not investigated, unrelated to File Fresh.
+
 ## Remaining limitations / target-machine validation
+
+- File Fresh: first worksheet is the default; other sheets are selectable. Dates are not reformatted (flagged only). Recipes match columns by name (case/space-insensitive), so renamed source columns need a fresh recipe.
 
 - Outlook COM, Excel COM, Outlook drafts and the Tk/PySide6 GUIs on Windows were not run here (logic tested with fakes; RFP pages smoke-launched offscreen). Steps: `Outlook-Export/README.md` → "Validate on the target Windows PC"; Audit drafts: create one draft per audit type.
 - `Outlook-Export/dist/InboxEmailExporter.exe` is the old v1.5.2 build. It stays compatible with the migrated DB (v1.5.2 only uses `exports`), but rebuild with `py build_v1_5_2.py` to get reconciliation/retry.

@@ -9,7 +9,7 @@ import logging
 import streamlit as st
 
 from audit_suite.config import APP_TITLE
-from audit_suite.ui import audits_page, home, hr_page
+from audit_suite.ui import audits_page, file_fresh_page, home, hr_page
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -18,6 +18,7 @@ def app():
     st.set_page_config(page_title=APP_TITLE, page_icon="⚡", layout="wide")
     pages = {
         "home": st.Page(home.page, title="Home", icon="🏠", url_path="home", default=True),
+        "fresh": st.Page(file_fresh_page.page, title="File Fresh", icon="✨", url_path="file-fresh"),
         "audits": st.Page(audits_page.page, title="Kronos audits", icon="📋", url_path="audits"),
         "hr": st.Page(hr_page.page, title="HR Data Toolbox", icon="🧰", url_path="hr-toolbox"),
     }

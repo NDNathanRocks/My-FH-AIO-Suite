@@ -8,6 +8,7 @@ import streamlit as st
 
 from ..common.excel import XLSX_MIME
 from ..common.files import InputFileError, validate_upload
+from ..file_fresh.handoff import HR_SESSION_KEY
 from ..hr_toolbox import load, process, sheets
 from .common import apply_styles, counts_row, hero
 
@@ -82,6 +83,14 @@ def page():
     apply_styles()
     hero("🧰 HR Data Toolbox", "Local multi-file matching. Each lookup can use a different working-file identifier. Output is always Excel.")
     working_file = st.file_uploader("Working file", type=list(HR_TYPES), key="hr_working")
+    handed_off = st.session_state.get(HR_SESSION_KEY)
+    if working_file is None and handed_off is not None:
+        working_file = handed_off
+        info, clear = st.columns([5, 1], vertical_alignment="center")
+        info.info(f"Using the cleaned file from File Fresh: {handed_off.name}. Upload a file above to use a different one.")
+        if clear.button("Discard", key="hr_discard_handoff"):
+            st.session_state.pop(HR_SESSION_KEY, None)
+            st.rerun()
     lookup_files = st.file_uploader("Lookup files", type=list(HR_TYPES), accept_multiple_files=True, key="hr_lookups")
     if not working_file or not lookup_files:
         st.info("Upload one working file and at least one lookup file to continue.")
