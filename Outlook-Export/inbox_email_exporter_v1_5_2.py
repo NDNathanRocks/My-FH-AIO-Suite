@@ -28,6 +28,7 @@ from exporter_core.engine import EngineConfig, new_run_id, run_export
 from exporter_core.errors import exception_details
 from exporter_core.files import atomic_json
 from exporter_core.lock import acquire_lock, release_lock
+from exporter_core.log_buffer import FILTERS as LOG_FILTERS, LogBuffer
 from exporter_core.naming import normalize_windows_path
 from exporter_core.reconcile import reconcile
 from exporter_core.reports import reconciliation_text, write_reconciliation, write_run_reports
@@ -301,10 +302,7 @@ class App(tk.Tk):
         self.eta_lbl.pack(side="left")
         self.time_lbl = ttk.Label(m, text="Last update: -")
         self.time_lbl.pack(side="right")
-        self.console = tk.Text(run, state="disabled", font=("Segoe UI", 9), bg="#F7F9FC", relief="flat")
-        self.console.pack(fill="both", expand=True)
-        for tag, color in (("INFO", "#245A9A"), ("SUCCESS", "#107C10"), ("WARNING", "#986F0B"), ("ERROR", "#C50F1F")):
-            self.console.tag_configure(tag, foreground=color)
+        self.build_console(run)
 
         mode = ttk.Frame(settings)
         mode.pack(fill="x")
@@ -498,6 +496,107 @@ class App(tk.Tk):
         finally:
             con.close()
 
+    # ---------- run log console (Home tab) ----------
+    CONSOLE_VIEW_LINES = 20_000  # lines kept in the widget; the full run stays in self.log_buffer
+
+    def build_console(self, parent):
+        """Scrollable, filterable run log. Scrolling up stops auto-follow so lines can be read mid-run."""
+        self.log_buffer = LogBuffer()
+        bar = ttk.Frame(parent)
+        bar.pack(fill="x", pady=(4, 2))
+        ttk.Label(bar, text="Show").pack(side="left")
+        self.log_filter = tk.StringVar(value="All messages")
+        box = ttk.Combobox(bar, textvariable=self.log_filter, values=list(LOG_FILTERS), state="readonly", width=20)
+        box.pack(side="left", padx=(4, 10))
+        box.bind("<<ComboboxSelected>>", lambda _e: self.redraw_console())
+        self.follow_log = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bar, text="Follow latest", variable=self.follow_log, command=self.on_follow_toggled).pack(side="left")
+        ttk.Button(bar, text="Next error", command=lambda: self.jump_to("ERROR")).pack(side="left", padx=(10, 0))
+        ttk.Button(bar, text="Next warning", command=lambda: self.jump_to("WARNING")).pack(side="left", padx=4)
+        ttk.Button(bar, text="Copy log", command=self.copy_log).pack(side="left")
+        ttk.Button(bar, text="Clear", command=self.clear_console).pack(side="left", padx=4)
+        self.log_summary = ttk.Label(parent, text="")
+        self.log_summary.pack(anchor="w", pady=(0, 2))
+        box_frame = ttk.Frame(parent)
+        box_frame.pack(fill="both", expand=True)
+        self.console = tk.Text(box_frame, state="disabled", font=("Segoe UI", 9), bg="#F7F9FC", relief="flat", wrap="word")
+        scroll = ttk.Scrollbar(box_frame, orient="vertical", command=self.console.yview)
+        self.console.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.console.pack(side="left", fill="both", expand=True)
+        for tag, color in (("INFO", "#245A9A"), ("SUCCESS", "#107C10"), ("WARNING", "#986F0B"), ("ERROR", "#C50F1F")):
+            self.console.tag_configure(tag, foreground=color)
+        self.console.tag_configure("FOCUS", background="#FFF4CE")
+        # Mouse wheel / keys / scrollbar drag that leave the bottom pause following; reaching the bottom resumes it.
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>", "<Prior>", "<Up>", "<ButtonRelease-1>"):
+            self.console.bind(sequence, lambda _e: self.after_idle(self.sync_follow), add="+")
+        scroll.bind("<ButtonRelease-1>", lambda _e: self.after_idle(self.sync_follow), add="+")
+        self.update_log_summary()
+
+    def console_at_bottom(self):
+        return self.console.yview()[1] >= 0.999
+
+    def sync_follow(self):
+        self.follow_log.set(self.console_at_bottom())
+
+    def on_follow_toggled(self):
+        if self.follow_log.get():
+            self.console.see("end")
+
+    def _insert_line(self, line):
+        self.console.insert("end", f"{line.time}  {line.text}\n", line.tag)
+
+    def _trim_console(self):
+        extra = int(self.console.index("end-1c").split(".")[0]) - self.CONSOLE_VIEW_LINES
+        if extra > 0:
+            self.console.delete("1.0", f"{extra + 1}.0")
+
+    def append_log(self, level, msg):
+        line = self.log_buffer.add(level, msg)
+        if self.log_buffer.shows(line, self.log_filter.get()):
+            self.console.config(state="normal")
+            self._insert_line(line)
+            self._trim_console()
+            self.console.config(state="disabled")
+            if self.follow_log.get():
+                self.console.see("end")
+        self.update_log_summary()
+
+    def redraw_console(self):
+        self.console.config(state="normal")
+        self.console.delete("1.0", "end")
+        for line in self.log_buffer.visible(self.log_filter.get())[-self.CONSOLE_VIEW_LINES:]:
+            self._insert_line(line)
+        self.console.config(state="disabled")
+        self.console.see("end")
+        self.follow_log.set(True)
+
+    def update_log_summary(self):
+        self.log_summary.config(text=self.log_buffer.summary(), foreground="#C50F1F" if self.log_buffer.counts["ERROR"] else "")
+
+    def jump_to(self, tag):
+        """Scroll to the next line with ``tag`` below the current view (wraps to the top)."""
+        ranges = self.console.tag_ranges(tag)
+        if not ranges:
+            return self.status.config(text=f"No {tag.lower()}s in the log view")
+        self.follow_log.set(False)
+        current = self.console.index("@0,%d" % self.console.winfo_height())
+        starts = [ranges[i] for i in range(0, len(ranges), 2)]
+        target = next((str(r) for r in starts if self.console.compare(r, ">", current)), str(starts[0]))
+        self.console.tag_remove("FOCUS", "1.0", "end")
+        self.console.tag_add("FOCUS", f"{target} linestart", f"{target} lineend")
+        self.console.see(target)
+
+    def copy_log(self):
+        self.clipboard_clear()
+        self.clipboard_append(self.log_buffer.as_text(self.log_filter.get()))
+        self.status.config(text="Log copied to clipboard")
+
+    def clear_console(self):
+        self.log_buffer.clear()
+        self.redraw_console()
+        self.update_log_summary()
+
     # ---------- runs ----------
     def invalidate(self):
         self.dry_token = None
@@ -535,6 +634,7 @@ class App(tk.Tk):
         self.pause_event.clear()
         self.run_started = time.monotonic()
         self.bar["value"] = 0
+        self.clear_console()  # counts and "Next error" are per run; earlier runs are in the Logs folder
         for button in self.run_buttons:
             button.config(state="disabled")
         self.pause.config(state="normal")
@@ -575,12 +675,7 @@ class App(tk.Tk):
                 event = self.events.get_nowait()
                 kind = event[0]
                 if kind == "log":
-                    level, msg = event[1:]
-                    tag = "ERROR" if level == "ERROR" else "WARNING" if level == "WARNING" else "SUCCESS" if "EXPORTED" in msg else "INFO"
-                    self.console.config(state="normal")
-                    self.console.insert("end", msg.split(" | ", 2)[-1] + "\n", tag)
-                    self.console.see("end")
-                    self.console.config(state="disabled")
+                    self.append_log(*event[1:])
                 elif kind == "progress":
                     processed, total, elapsed, eta, status = event[1:]
                     pct = processed / total * 100 if total else 0

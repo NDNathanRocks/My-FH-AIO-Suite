@@ -26,6 +26,8 @@ Build the single-file exe: `py -m pip install -r requirements-dev.txt` then `py 
 | Retry Missing | Exports never-exported items and re-exports completed records whose file is missing, empty or corrupt. Failed items are left for Retry Failed. |
 | Reports → Check Database vs Files | Offline check of the database against the export folder; no Outlook needed. |
 
+Run log on the Export tab: scrollable while a run is going. Scroll up (wheel, keys or scrollbar) and the log stops following new lines so you can read; tick **Follow latest** or scroll to the bottom to resume. **Show** filters to warnings and errors or errors only, **Next error / Next warning** jump to and highlight the next one, **Copy log** copies what is shown, and the line under the toolbar counts errors, warnings and exports for the current run (cleared when a new run starts; every run is still in the log files below).
+
 Each run produces, in `logs\`:
 - `audit_<run>.xlsx`: summary, per-item detail (stage, error category, retryable) and item types
 - `failures_<run>.csv`
