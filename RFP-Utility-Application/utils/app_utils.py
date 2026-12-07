@@ -272,10 +272,45 @@ import psutil
 import time
 import subprocess
 
-def _force_excel_recalc(path, sheet_name=None, refresh_external=True, row_numbers=None):
+RECALC_WORKER_FLAG = "--recalc-worker"  # main.py runs only the recalc (no window) when given this
+
+
+def _excel_pid(excel):
+    """Process id of a COM Excel instance (Windows), or None."""
+    try:
+        import win32process
+        return int(win32process.GetWindowThreadProcessId(int(excel.Hwnd))[1])
+    except Exception:
+        return None
+
+
+def _kill_excel_pid(pid, *, wait_seconds: float = 5.0) -> None:
+    """Make sure *our* hidden Excel is gone (never touches any other Excel window)."""
+    if not pid:
+        return
+    try:
+        proc = psutil.Process(pid)
+        if not (proc.name() or "").lower().startswith("excel"):
+            return
+        proc.wait(timeout=wait_seconds)
+    except psutil.TimeoutExpired:
+        try:
+            proc.kill()
+            logger.warning("Excel COM instance did not exit; killed | pid=%s", pid)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+def _force_excel_recalc(path, sheet_name=None, refresh_external=True, row_numbers=None, on_started=None):
     """
     Uses pywin32 COM to automate Excel directly (Windows only).
     Requires Excel to be installed.
+
+    A private, hidden Excel instance is always used (DispatchEx), so a workbook the
+    user has open in their own Excel is never touched, saved or closed, and their
+    Excel is never quit. That instance is always shut down, even on errors.
 
     Args:
         path: Workbook path.
@@ -283,28 +318,31 @@ def _force_excel_recalc(path, sheet_name=None, refresh_external=True, row_number
         refresh_external: If True, run RefreshAll + async wait before calculation.
         row_numbers: Optional list of 1-based row numbers. When provided with sheet_name,
                      only those specific rows are recalculated instead of the whole sheet.
+        on_started: Optional callback(pid) once the private Excel exists (used by the
+                    recalc worker so the parent can clean up after a timeout).
     """
     pythoncom.CoInitialize()  # Initialize COM
-
+    excel = wb = None
+    pid = None
     try:
-        excel = win32com.client.Dispatch("Excel.Application")
+        excel = win32com.client.DispatchEx("Excel.Application")
         # Keep Excel silent/hidden for speed and less disruption.
         excel.Visible = False
         excel.DisplayAlerts = False
+        pid = _excel_pid(excel)
+        if on_started:
+            try:
+                on_started(pid)
+            except Exception:
+                pass
 
-        # Try to reduce Excel process priority to avoid overwhelming the machine
-        # (best-effort; may affect other Excel instances). This helps packaged
-        # apps avoid driving the system to "Not Responding" during heavy recalc.
-        try:
-            for p in psutil.process_iter(['name']):
-                nm = (p.info.get('name') or "").lower()
-                if nm.startswith('excel'):
-                    try:
-                        p.nice(psutil.IDLE_PRIORITY_CLASS)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+        # Lower the priority of OUR Excel only, so the machine stays responsive
+        # without slowing down any Excel window the user is working in.
+        if pid:
+            try:
+                psutil.Process(pid).nice(getattr(psutil, "IDLE_PRIORITY_CLASS", 19))
+            except Exception:
+                pass
 
         wb = excel.Workbooks.Open(path)
 
@@ -331,62 +369,93 @@ def _force_excel_recalc(path, sheet_name=None, refresh_external=True, row_number
                 excel.Calculate()
         else:
             excel.Calculate()
-        
+
         try:
             wb.Save()
-        except Exception as e:
+        except Exception:
             logger.exception("Excel COM save failed")
-
-        try:
-            wb.Close()
-        except Exception as e:
-            logger.exception("Excel COM close workbook failed")
-
-        try:
-            excel.Quit()
-        except Exception as e:
-            logger.exception("Excel COM quit failed")
-
-        wb = None
-        excel = None
-        del wb, excel
-        gc.collect()
-        
     finally:
-        pythoncom.CoUninitialize()
+        if wb is not None:
+            try:
+                wb.Close(SaveChanges=False)
+            except Exception:
+                logger.exception("Excel COM close workbook failed")
+        if excel is not None:
+            try:
+                excel.Quit()
+            except Exception:
+                logger.exception("Excel COM quit failed")
+        wb = excel = None
+        gc.collect()
+        try:
+            pythoncom.CoUninitialize()
+        finally:
+            _kill_excel_pid(pid)
+
+
+def _recalc_command(path, sheet_name=None, refresh_external=True, row_numbers=None):
+    """Command line for the out-of-process recalc.
+
+    Packaged (.exe): ``sys.executable`` IS the app, so it must be started with
+    RECALC_WORKER_FLAG (main.py then runs only the recalc and exits). Starting it
+    without the flag opened a second MyAgencyPro window on every "Only new RFPs" run.
+    From source: run utils/recalc_subprocess.py with the same interpreter.
+    """
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, RECALC_WORKER_FLAG]
+    else:
+        cmd = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "recalc_subprocess.py")]
+    cmd += ["--path", path]
+    if sheet_name:
+        cmd += ["--sheet", sheet_name]
+    cmd += ["--refresh-external", "1" if refresh_external else "0"]
+    if row_numbers:
+        cmd += ["--rows", ",".join(str(int(x)) for x in row_numbers)]
+    return cmd
+
+
+def _pid_from_output(text) -> "int | None":
+    for line in (text or "").splitlines():
+        if line.startswith("EXCEL_PID="):
+            try:
+                return int(line.split("=", 1)[1])
+            except ValueError:
+                return None
+    return None
 
 
 def run_excel_recalc_subprocess(path, sheet_name=None, refresh_external=True, row_numbers=None, timeout: int = 600):
-    """Run Excel recalc in a separate process by invoking `utils/recalc_subprocess.py`.
+    """Run Excel recalc in a separate, windowless process.
 
-    Falls back to in-process `_force_excel_recalc` on failure.
+    Falls back to in-process `_force_excel_recalc` when the worker fails. After a
+    timeout the worker and its private Excel are stopped and no second attempt is
+    made (the caller's cache check decides whether to escalate).
     """
+    cmd = _recalc_command(path, sheet_name, refresh_external, row_numbers)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        script_dir = os.path.dirname(__file__)
-        script_path = os.path.join(script_dir, "recalc_subprocess.py")
-
-        cmd = [sys.executable, script_path, "--path", path]
-        if sheet_name:
-            cmd += ["--sheet", sheet_name]
-        cmd += ["--refresh-external", "1" if refresh_external else "0"]
-        if row_numbers:
-            cmd += ["--rows", ",".join(str(int(x)) for x in row_numbers)]
-
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        if proc.returncode != 0:
-            logger.warning(
-                "Subprocess recalc failed, rc=%s, stderr=%s", proc.returncode, proc.stderr
-            )
-            # Fallback to in-process recalc
-            _force_excel_recalc(path, sheet_name=sheet_name, refresh_external=refresh_external, row_numbers=row_numbers)
-        else:
-            logger.info("Subprocess recalc completed | path=%s | sheet=%s", path, sheet_name)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, creationflags=flags)
     except Exception as e:
-        logger.exception("Subprocess recalc failed, falling back to in-process: %s", e)
+        logger.exception("Subprocess recalc could not start, falling back to in-process: %s", e)
+        _force_excel_recalc(path, sheet_name=sheet_name, refresh_external=refresh_external, row_numbers=row_numbers)
+        return
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+        _kill_excel_pid(_pid_from_output(out), wait_seconds=0.1)
+        logger.error("Subprocess recalc timed out after %ss and was stopped | path=%s | sheet=%s", timeout, path, sheet_name)
+        return
+    if proc.returncode != 0:
+        logger.warning("Subprocess recalc failed, rc=%s, stderr=%s", proc.returncode, err)
+        _kill_excel_pid(_pid_from_output(out), wait_seconds=0.1)
         try:
             _force_excel_recalc(path, sheet_name=sheet_name, refresh_external=refresh_external, row_numbers=row_numbers)
         except Exception:
             logger.exception("In-process recalc also failed.")
+    else:
+        logger.info("Subprocess recalc completed | path=%s | sheet=%s", path, sheet_name)
 
 # -------------------------------------------------------------------
 # 3b. Safe workbook save (no lingering file handles on Windows)

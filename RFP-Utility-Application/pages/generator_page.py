@@ -269,20 +269,33 @@ def _formula_cache_health(
         rows_checked = 0
         rows_skipped = 0
 
-        for r in range(HEADER_ROW_INDEX + 1, ws_f.max_row + 1):
+        # Stream both workbooks row by row. (Random access like ws["E10"] on a read-only
+        # worksheet re-reads the sheet from the top each time, which made this check take
+        # minutes on large trackers and made "Only new RFPs" look frozen.)
+        idx = lambda letter: column_index_from_string(letter) - 1 if letter else None  # noqa: E731
+        inv_i, rfp_i = idx(inv_col), idx(rfp_col)
+        target_idx = {name: idx(letter) for name, letter in target_cols.items()}
+        width = max([i for i in [inv_i, rfp_i, *target_idx.values()] if i is not None], default=0) + 1
+
+        def _cell(row, i):
+            return row[i] if i is not None and i < len(row) else None
+
+        rows_f = ws_f.iter_rows(min_row=HEADER_ROW_INDEX + 1, max_col=width, values_only=True)
+        rows_v = ws_v.iter_rows(min_row=HEADER_ROW_INDEX + 1, max_col=width, values_only=True)
+        for r, (row_f, row_v) in enumerate(zip(rows_f, rows_v), start=HEADER_ROW_INDEX + 1):
             if only_new and rfp_col:
-                rfp_state = str(ws_f[f"{rfp_col}{r}"].value or "").strip().upper()
+                rfp_state = str(_cell(row_f, rfp_i) or "").strip().upper()
                 if rfp_state != "N":
                     rows_skipped += 1
                     continue
 
             rows_checked += 1
-            inv = str(ws_f[f"{inv_col}{r}"].value or "").strip() if inv_col else ""
-            for col_name, col_letter in target_cols.items():
-                formula_raw = ws_f[f"{col_letter}{r}"].value
+            inv = str(_cell(row_f, inv_i) or "").strip() if inv_col else ""
+            for col_name, col_i in target_idx.items():
+                formula_raw = _cell(row_f, col_i)
                 if isinstance(formula_raw, str) and formula_raw.startswith("="):
                     formula_cells += 1
-                    cached_val = ws_v[f"{col_letter}{r}"].value
+                    cached_val = _cell(row_v, col_i)
                     if cached_val is None or str(cached_val).strip() == "":
                         missing_cached += 1
                         if len(sample_missing) < 10:
@@ -461,32 +474,35 @@ def _update_tracker_rfp_prepared(tracker_path: str, sheet_name: str, invoice_num
             )
             return 0, len(invoice_numbers), sorted(list(invoice_numbers)), None
 
-        # Build strict index (trim only; preserve case/symbols; coerce 6058.0 -> '6058')
+        # Build strict index (trim only; preserve case/symbols; coerce 6058.0 -> '6058').
+        # One streaming pass (fast in read-only mode too); later duplicates win, as before.
+        wanted = {_normalize_invoice_strict(inv) for inv in invoice_numbers}
+        inv_i = column_index_from_string(inv_col) - 1
+        headers = {i: str(v or "").strip() for i, v in enumerate(next(ws.iter_rows(min_row=HEADER_ROW_INDEX, max_row=HEADER_ROW_INDEX, values_only=True), ()), start=1)}
         index: Dict[str, int] = {}
-        for r in range(HEADER_ROW_INDEX + 1, ws.max_row + 1):
-            key = _normalize_invoice_strict(ws[f"{inv_col}{r}"].value)
+        row_values: Dict[int, tuple] = {}
+        for r, values in enumerate(ws.iter_rows(min_row=HEADER_ROW_INDEX + 1, values_only=True), start=HEADER_ROW_INDEX + 1):
+            key = _normalize_invoice_strict(values[inv_i] if inv_i < len(values) else None)
             if key:
                 index[key] = r
+                if skip_update and key in wanted:
+                    row_values[r] = values
 
         updated = 0
         not_found: List[str] = []
         skipped_rows: List[Dict[str, any]] = []
-        
+
         for inv in sorted(invoice_numbers):
             row = index.get(_normalize_invoice_strict(inv))
             if row:
                 try:
                     if skip_update:
-                        # Collect row data for export
+                        # Collect row data for export: every column that has a header
                         row_data = {}
-                        # Read-only rows contain EmptyCell objects without .column; use position instead.
-                        for col_idx, cell in enumerate(ws[row], start=1):
-                            col_letter = get_column_letter(getattr(cell, "column", None) or col_idx)
-                            # Find header for this column
-                            header_cell = ws[f"{col_letter}{HEADER_ROW_INDEX}"]
-                            header = str(header_cell.value or "").strip()
+                        for col_idx, value in enumerate(row_values.get(row, ()), start=1):
+                            header = headers.get(col_idx, "")
                             if header:
-                                row_data[header] = cell.value
+                                row_data[header] = value
                         skipped_rows.append(row_data)
                     else:
                         ws[f"{rfp_col}{row}"].value = "Y"
@@ -940,8 +956,10 @@ class GeneratorPage(QWidget):
 
     def _end_busy(self) -> None:
         self.lbl_status.clear()
-        QGuiApplication.restoreOverrideCursor()
+        if QGuiApplication.overrideCursor() is not None:
+            QGuiApplication.restoreOverrideCursor()
         self._set_controls_enabled(True)
+        self._check_ready()  # keep Generate disabled until a company/tracker is valid
         QGuiApplication.processEvents()
 
     # ────────────────────────── Data / parsing ──────────────────────────
@@ -1018,8 +1036,25 @@ class GeneratorPage(QWidget):
         self._check_ready()
 
     # ────────────────────────── Generate flow ──────────────────────────
+    def _generation_running(self) -> bool:
+        return bool(self._generation_thread is not None and self._generation_thread.isRunning())
+
+    def _cleanup_generation_thread(self) -> None:
+        """Stop the (already finished) worker thread and free it so nothing lingers between runs."""
+        thread, worker = self._generation_thread, getattr(self, "_generation_worker", None)
+        self._generation_thread, self._generation_worker = None, None
+        if thread is not None:
+            thread.quit()
+            thread.wait(5000)
+            thread.deleteLater()
+        if worker is not None:
+            worker.deleteLater()
+
     def generate(self) -> None:
         """Start RFP generation in a background thread to prevent UI freeze."""
+        if self._generation_running():
+            QMessageBox.information(self, "Already running", "RFPs are still being generated. Please wait for that run to finish.")
+            return
         run_id = new_run_id()
         self._run_id = run_id
         comp = self.cb_company.currentText()
@@ -1056,10 +1091,11 @@ class GeneratorPage(QWidget):
                 return
             out = os.path.join(out_dir, comp)
         
-        # Stop any existing worker
-        if self._generation_thread and self._generation_thread.isRunning():
-            self._generation_thread.quit()
-            self._generation_thread.wait()
+        # One generation at a time. (quit()/wait() cannot interrupt a running worker; it only
+        # froze the window until the previous run finished.)
+        if self._generation_running():
+            QMessageBox.information(self, "Already running", "RFPs are still being generated. Please wait for that run to finish.")
+            return
 
         # Create worker and thread
         self._generation_worker = GenerationWorker(
@@ -1100,9 +1136,10 @@ class GeneratorPage(QWidget):
 
     def _on_generation_error(self, error_msg: str) -> None:
         """Handle error from worker."""
-        logger.exception("Generation worker error | msg=%s", error_msg, extra={"run_id": self._run_id})
-        QMessageBox.critical(self, "Error", error_msg)
+        logger.error("Generation worker error | msg=%s", error_msg, extra={"run_id": self._run_id})
+        self._cleanup_generation_thread()
         self._end_busy()
+        QMessageBox.critical(self, "Error", error_msg)
 
     def _on_generation_finished(self, result: dict) -> None:
         """Handle successful completion from worker."""
@@ -1173,7 +1210,4 @@ class GeneratorPage(QWidget):
             self._run_id = "-"
             self._end_busy()
             
-            # Cleanup thread
-            if self._generation_thread:
-                self._generation_thread.quit()
-                self._generation_thread.wait()
+            self._cleanup_generation_thread()

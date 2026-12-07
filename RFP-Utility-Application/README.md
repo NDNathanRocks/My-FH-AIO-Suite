@@ -18,6 +18,12 @@ The app is designed for day-to-day operational use with clear UI flows, progress
 
 ## Recent Updates
 
+- Reliability fixes (no change to outputs, file names, PDF fields or tracker columns):
+  - Generating RFPs no longer opens a second MyAgencyPro window. The Excel recalculation runs in a hidden worker (`MyAgencyPro.exe --recalc-worker`, or `utils/recalc_subprocess.py` from source).
+  - Excel recalculation uses its own hidden Excel. Your open workbooks are never closed, and that Excel is always shut down, even after an error or timeout.
+  - "Only new RFPs" is fast on large trackers. The formula check took minutes and now takes under a second.
+  - Only one generation can run at a time ("Already running" message).
+
 - Added and stabilized additional pages beyond the original 4-page flow:
   - Invoice Check
   - Search and Audit
@@ -222,11 +228,14 @@ pip install -r requirements-dev.txt
 python -m pytest tests
 ```
 
-Windows COM modules are stubbed, so the tests run on any OS. On Linux, PySide6 needs `libegl1`. One test is marked `xfail` on purpose: it documents a known crash that is waiting on a decision (see root `PLAN.md` D3).
+Windows COM modules are stubbed, so the tests run on any OS. On Linux, PySide6 needs `libegl1`. `tests/test_reliability_fixes.py` covers the recalc worker, Excel clean-up and "Only new RFPs" speed with fakes.
 
-## Known issues awaiting a decision
+### Validating on Windows
 
-See root `PLAN.md` (D3–D5): the blank "RFP Prepared" fallback crashes; the "Total" end-marker column when the tracker has a leading blank column; blank HA check numbers recorded as `nan`.
+Excel COM cannot run in CI. After building the exe, run Generate with "Only new RFPs" once while one of your own workbooks is open in Excel, and check:
+- no second MyAgencyPro window opens;
+- your workbook stays open;
+- no extra `EXCEL.EXE` is left in Task Manager when the run ends.
 
 ## Troubleshooting
 

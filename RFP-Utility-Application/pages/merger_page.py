@@ -14,6 +14,7 @@ from PIL import Image
 from PyPDF2 import PdfMerger, PdfReader
 
 from openpyxl import load_workbook
+from openpyxl.utils.cell import column_index_from_string
 from openpyxl.utils import get_column_letter
 
 from PySide6.QtWidgets import (
@@ -865,12 +866,18 @@ class MergerPage(QWidget):
                         not_found.append({"CompanyName": company_name, "Invoice Number": inv, "Reason": "Headers missing"})
                     continue
 
-                # Build index from invoice value -> row number (strict compare: trimmed + uppercase)
+                # Build index from invoice value -> row number (strict compare: trimmed + uppercase).
+                # One streaming pass (fast in read-only preview mode too); later duplicates win, as before.
+                wanted = {self._norm_invoice_value(inv) for inv in inv_list}
+                inv_i = column_index_from_string(inv_col) - 1
                 index: Dict[str, int] = {}
-                for r in range(4, ws.max_row + 1):  # data starts at row 4
-                    v = self._norm_invoice_value(ws[f"{inv_col}{r}"].value)
+                row_values: Dict[int, tuple] = {}
+                for r, values in enumerate(ws.iter_rows(min_row=4, values_only=True), start=4):  # data starts at row 4
+                    v = self._norm_invoice_value(values[inv_i] if inv_i < len(values) else None)
                     if v:
                         index[v] = r
+                        if skip_update and v in wanted:
+                            row_values[r] = values
 
                 # Update rows (or collect for preview)
                 for inv in inv_list:
@@ -881,8 +888,10 @@ class MergerPage(QWidget):
                             if skip_update:
                                 # Collect row data for preview
                                 row_data = {"CompanyName": company_name, "Invoice Number": inv}
+                                values = row_values.get(row, ())
                                 for col_name, col_letter in hdr.items():
-                                    row_data[col_name] = ws[f"{col_letter}{row}"].value
+                                    i = column_index_from_string(col_letter) - 1
+                                    row_data[col_name] = values[i] if i < len(values) else None
                                 preview_rows.append(row_data)
                             else:
                                 ws[f"{merged_col}{row}"].value = "Y"

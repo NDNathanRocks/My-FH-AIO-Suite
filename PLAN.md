@@ -19,6 +19,7 @@ Source of truth: `PROMPT.MD`. Status legend: [x] done · [~] partial · [ ] open
 - [x] Stage 2 – Outlook-Export: core module, manifest + reconciliation + retry, safe migration, tests.
 - [x] Stage 3 – RFP: regression tests for transformations, safe fixes only.
 - [x] Stage 4 – Macro-Vision + per-project READMEs + final validation sweep.
+- [x] Stage 7 – Outlook-Export run log: scrollbar, follow-latest, filter, next error/warning, copy (`exporter_core/log_buffer.py`). RFP reliability: bugs 23–28 (duplicate app windows, orphan/hijacked Excel, slow "Only new RFPs"); tests `tests/test_reliability_fixes.py`.
 - [x] Stage 6 – File Fresh for large files (preview-first, on-click full processing, Arrow-vectorised cleaning, Excel→CSV quick convert, column shortlist tools); Kronos audits renamed **MySchedule Pro Audits** with Downloads auto-find per export (`audit_suite/downloads.py`, tests `test_downloads.py`).
 - [x] Stage 5 – Audit-Processor: **File Fresh** page (core cleanup, recipes, batch/combine, audit + HR handoff). Tests: `test_file_fresh.py`, `test_file_fresh_ui.py`; browser-checked with Playwright (upload → pick header → clean → ZIP → HR handoff).
 
@@ -65,6 +66,12 @@ Differences: shared header styling, formula-like text kept as text, per-tool iso
 | 20 | RFP · `requirements.txt` | Pillow, psutil, pywin32 imported but not listed | Med | Fresh install fails to start | Added (ranged) | None | [x] |
 | 21 | RFP · end marker | With a leading blank column, the "Total" check reads the Unit column, not Site | Low? | Possible extra RFP for a Total row | See D4 | Business rule unknown | [x] owner decision |
 | 22 | RFP · `check_page.build_ha_lookup` | Blank `Last Issued Check Num` becomes text `"nan"` | Med | `nan` may be written as Remittance ID | See D5 | Changes tracker values | [x] owner decision |
+| 23 | RFP · recalc when packaged | `run_excel_recalc_subprocess` ran `[sys.executable, script]`; in the .exe `sys.executable` is MyAgencyPro itself, so every recalc opened a **second app window** and waited up to 600 s | High | "Multiple instances" during Generate; "Only new RFPs" appeared to hang | Exe is started with `--recalc-worker` (main.py runs only the recalc, no window); no console window (`CREATE_NO_WINDOW`) | None (same recalc, same tracker) | [x] tested |
+| 24 | RFP · `utils/recalc_subprocess.py` | Run from source, it could not import `utils.app_utils` (wrong `sys.path`), so the recalc always failed and fell back into the app process | Med | UI freeze; doubled time | Adds project root to `sys.path` | None | [x] tested |
+| 25 | RFP · `_force_excel_recalc` | `Dispatch` attached to the user's open Excel, then `Quit()` closed it; failures left hidden `EXCEL.EXE` processes; it lowered the priority of *every* Excel | High | Lost user work / orphan Excel instances | Private `DispatchEx` instance, always closed + quit in `finally`, its own pid killed only if it lingers; timeout stops worker and its Excel, no blind retry | None | [x] tested (fakes) |
+| 26 | RFP · generator "Only new RFPs" | `_formula_cache_health` read read-only cells by address (each lookup re-parses the sheet): 3,000 rows ≈ 200 s, called up to 3× per run | High | "Only new" looked broken → staff used "all" | Single streaming pass (<1 s); same results | None | [x] tested |
+| 27 | RFP · tracker index (generator + merger preview) | Same per-cell read-only access when building the invoice index / preview rows | Med | Slow "Skip tracker update" previews | Single `iter_rows` pass; later duplicates still win | None | [x] tested |
+| 28 | RFP · generator thread | A second Generate quit()/wait()ed a running worker (freezes UI, cannot stop it); error path never freed the thread | Med | Overlapping runs, stuck thread | "Already running" message; thread/worker freed on finish and on error | None | [x] tested |
 | 1 | Repo root | DBs, logs, audit xlsx, build/, dist/*.exe, `__pycache__` are tracked in Git | High | HR/email metadata in history | Untracked + ignored (D1) | `git pull` deletes local copies (owner confirmed backups) | [x] D1 |
 
 ## Decisions (all resolved by owner)
@@ -83,6 +90,7 @@ Differences: shared header styling, formula-like text kept as text, per-tool iso
 
 - File Fresh: first worksheet is the default; other sheets are selectable. Dates are not reformatted (flagged only). Recipes match columns by name (case/space-insensitive), so renamed source columns need a fresh recipe.
 
+- RFP (bugs 23–25): on Windows, run "Only new RFPs" once from the packaged exe and confirm no second MyAgencyPro window opens and no `EXCEL.EXE` stays in Task Manager afterwards; also with your own Excel workbook open (it must stay open).
 - Outlook COM, Excel COM, Outlook drafts and the Tk/PySide6 GUIs on Windows were not run here (logic tested with fakes; RFP pages smoke-launched offscreen). Steps: `Outlook-Export/README.md` → "Validate on the target Windows PC"; Audit drafts: create one draft per audit type.
 - `Outlook-Export/dist/InboxEmailExporter.exe` is the old v1.5.2 build. It stays compatible with the migrated DB (v1.5.2 only uses `exports`), but rebuild with `py build_v1_5_2.py` to get reconciliation/retry.
 - Macro-Vision: no automated tests (needs a desktop session); syntax-checked only.

@@ -15,6 +15,12 @@
 import os
 import sys
 
+# Packaged builds start themselves with this flag to recalculate a tracker copy in a
+# separate, windowless process. Handle it before anything creates a window.
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--recalc-worker":
+	from utils.recalc_subprocess import main as _recalc_main
+	sys.exit(_recalc_main(sys.argv[2:]))
+
 from utils.logging_utils import configure_app_logging, get_logger, install_qmessagebox_logging
 
 LOG_PATH = configure_app_logging()

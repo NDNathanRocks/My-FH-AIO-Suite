@@ -7,8 +7,21 @@ so the main GUI process is not blocked or overwhelmed by COM-driven Excel CPU
 usage (useful when packaged or under heavy load).
 """
 import argparse
-import sys
 import os
+import sys
+
+# Running as "python utils/recalc_subprocess.py" puts utils/ (not the project root) on
+# sys.path, so "from utils.app_utils import ..." failed and every recalc silently fell
+# back to the GUI process. Make the project root importable.
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+def _report_pid(pid):
+    """Tell the parent which Excel is ours so it can stop it after a timeout."""
+    if pid and sys.stdout:
+        print(f"EXCEL_PID={pid}", flush=True)
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Run Excel recalc in subprocess.")
@@ -33,7 +46,8 @@ def main(argv=None):
         return 2
 
     try:
-        _force_excel_recalc(args.path, sheet_name=args.sheet, refresh_external=bool(args.refresh_external), row_numbers=row_numbers)
+        _force_excel_recalc(args.path, sheet_name=args.sheet, refresh_external=bool(args.refresh_external),
+                            row_numbers=row_numbers, on_started=_report_pid)
     except Exception as e:
         print(f"Recalc subprocess failed: {e}", file=sys.stderr)
         return 3
