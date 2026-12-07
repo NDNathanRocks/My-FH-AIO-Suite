@@ -29,6 +29,7 @@ def main(argv=None):
     parser.add_argument("--sheet", default=None, help="Worksheet name")
     parser.add_argument("--refresh-external", type=int, choices=(0,1), default=1)
     parser.add_argument("--rows", default=None, help="Comma-separated 1-based row numbers")
+    parser.add_argument("--targets-file", default=None, help="JSON {sheet: [rows] or null}: several sheets in one Excel session")
     args = parser.parse_args(argv)
 
     row_numbers = None
@@ -37,6 +38,16 @@ def main(argv=None):
             row_numbers = [int(x) for x in args.rows.split(",") if x.strip()]
         except Exception:
             row_numbers = None
+
+    targets = None
+    if args.targets_file:
+        import json
+        try:
+            with open(args.targets_file, encoding="utf-8") as f:
+                targets = json.load(f) or None
+        except Exception as e:
+            print(f"Invalid --targets-file: {e}", file=sys.stderr)
+            return 4
 
     # Import here to avoid circular import during normal app startup
     try:
@@ -47,7 +58,7 @@ def main(argv=None):
 
     try:
         _force_excel_recalc(args.path, sheet_name=args.sheet, refresh_external=bool(args.refresh_external),
-                            row_numbers=row_numbers, on_started=_report_pid)
+                            row_numbers=row_numbers, on_started=_report_pid, **({"targets": targets} if targets else {}))
     except Exception as e:
         print(f"Recalc subprocess failed: {e}", file=sys.stderr)
         return 3

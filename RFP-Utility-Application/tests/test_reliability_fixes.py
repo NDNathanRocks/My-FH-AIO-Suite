@@ -338,3 +338,72 @@ def test_cleanup_releases_finished_thread_and_worker():
     assert thread.calls == ["quit", "wait", "deleteLater"] and worker.calls == ["deleteLater"]
     page._generation_thread = None
     assert gen.GeneratorPage._generation_running(page) is False
+
+
+# ─────────────────────────── all agencies: several sheets in one Excel session ───────────────────────────
+
+def test_recalc_targets_go_to_worker_via_temp_file_and_are_cleaned_up(monkeypatch):
+    import json
+    seen = {}
+
+    class P(FakePopen):
+        behaviour = "ok"
+
+        def __init__(self, cmd, **kw):
+            super().__init__(cmd, **kw)
+            path = cmd[cmd.index("--targets-file") + 1]
+            with open(path, encoding="utf-8") as f:
+                seen["targets"] = json.load(f)
+            seen["path"] = path
+
+    monkeypatch.setattr(au.subprocess, "Popen", P)
+    au.run_excel_recalc_subprocess("t.xlsx", refresh_external=False, targets={"Goodwill": [4, 6], "Nurse Co": None})
+    assert seen["targets"] == {"Goodwill": [4, 6], "Nurse Co": None}
+    assert not Path(seen["path"]).exists()
+
+
+def test_recalc_targets_fallback_in_process(monkeypatch):
+    FakePopen.behaviour = "fail"
+    got = []
+    monkeypatch.setattr(au.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(au, "_force_excel_recalc", lambda path, **kw: got.append(kw))
+    monkeypatch.setattr(au, "_kill_excel_pid", lambda pid, **k: None)
+    au.run_excel_recalc_subprocess("t.xlsx", refresh_external=False, targets={"S": [5]})
+    assert got == [{"sheet_name": None, "refresh_external": False, "row_numbers": None, "targets": {"S": [5]}}]
+
+
+def test_worker_script_reads_targets_file(tmp_path, monkeypatch):
+    import json
+    from utils import recalc_subprocess as rs
+    got = []
+    monkeypatch.setattr(au, "_force_excel_recalc", lambda path, **kw: got.append((path, kw.get("targets"))))
+    f = tmp_path / "t.json"
+    f.write_text(json.dumps({"A": [4], "B": None}))
+    assert rs.main(["--path", "X.xlsx", "--targets-file", str(f)]) == 0
+    assert got == [("X.xlsx", {"A": [4], "B": None})]
+
+
+def test_force_recalc_targets_calculates_each_sheet_in_one_session(monkeypatch):
+    excel = FakeExcel()
+    sheets = {}
+
+    class Sheet:
+        def __init__(self, name):
+            self.name, self.calls = name, []
+
+        def Rows(self, spec):
+            sheet = self
+            return type("R", (), {"Calculate": lambda _self: sheet.calls.append(spec)})()
+
+        def Calculate(self):
+            self.calls.append("ALL")
+
+    excel.wb.Worksheets = lambda name: sheets.setdefault(name, Sheet(name))
+    opened = []
+    monkeypatch.setattr(au.win32com.client, "DispatchEx", lambda prog: opened.append(prog) or excel, raising=False)
+    monkeypatch.setattr(au, "_excel_pid", lambda e: None)
+    monkeypatch.setattr(au.time, "sleep", lambda s: None)
+    au._force_excel_recalc("t.xlsx", refresh_external=False, targets={"Goodwill": [4, 6], "Nurse Co": None})
+    assert opened == ["Excel.Application"]
+    assert sheets["Goodwill"].calls == ["4:4", "6:6"] and sheets["Nurse Co"].calls == ["ALL"]
+    assert excel.wb.saved and excel.wb.closed and excel.quit_called

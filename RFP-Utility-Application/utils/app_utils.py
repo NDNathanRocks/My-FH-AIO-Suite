@@ -19,6 +19,7 @@ import sys
 import re
 import csv
 import json
+import tempfile
 import shutil
 import stat
 from datetime import datetime
@@ -303,7 +304,7 @@ def _kill_excel_pid(pid, *, wait_seconds: float = 5.0) -> None:
         pass
 
 
-def _force_excel_recalc(path, sheet_name=None, refresh_external=True, row_numbers=None, on_started=None):
+def _force_excel_recalc(path, sheet_name=None, refresh_external=True, row_numbers=None, on_started=None, targets=None):
     """
     Uses pywin32 COM to automate Excel directly (Windows only).
     Requires Excel to be installed.
@@ -320,6 +321,9 @@ def _force_excel_recalc(path, sheet_name=None, refresh_external=True, row_number
                      only those specific rows are recalculated instead of the whole sheet.
         on_started: Optional callback(pid) once the private Excel exists (used by the
                     recalc worker so the parent can clean up after a timeout).
+        targets: Optional {sheet_name: [rows] or None}. Recalculates several sheets in
+                 ONE Excel session (rows given → only those rows; None → whole sheet).
+                 Used by "All agencies" so Excel opens the tracker once, not per agency.
     """
     pythoncom.CoInitialize()  # Initialize COM
     excel = wb = None
@@ -352,7 +356,22 @@ def _force_excel_recalc(path, sheet_name=None, refresh_external=True, row_number
             excel.CalculateUntilAsyncQueriesDone()
             time.sleep(5)
 
-        if sheet_name:
+        if targets:
+            for t_sheet, t_rows in targets.items():
+                try:
+                    ws_obj = wb.Worksheets(t_sheet)
+                    if t_rows:
+                        for row_num in t_rows:
+                            ws_obj.Rows(f"{int(row_num)}:{int(row_num)}").Calculate()
+                            time.sleep(0.01)
+                    else:
+                        ws_obj.Calculate()
+                except Exception:
+                    logger.warning("Excel COM multi-sheet calculate failed; full calculate | sheet=%s", t_sheet)
+                    excel.Calculate()
+                    break
+            logger.info("Excel COM multi-sheet recalc | sheets=%s", list(targets))
+        elif sheet_name:
             try:
                 ws_obj = wb.Worksheets(sheet_name)
                 if row_numbers:
@@ -393,7 +412,7 @@ def _force_excel_recalc(path, sheet_name=None, refresh_external=True, row_number
             _kill_excel_pid(pid)
 
 
-def _recalc_command(path, sheet_name=None, refresh_external=True, row_numbers=None):
+def _recalc_command(path, sheet_name=None, refresh_external=True, row_numbers=None, targets_file=None):
     """Command line for the out-of-process recalc.
 
     Packaged (.exe): ``sys.executable`` IS the app, so it must be started with
@@ -411,6 +430,8 @@ def _recalc_command(path, sheet_name=None, refresh_external=True, row_numbers=No
     cmd += ["--refresh-external", "1" if refresh_external else "0"]
     if row_numbers:
         cmd += ["--rows", ",".join(str(int(x)) for x in row_numbers)]
+    if targets_file:
+        cmd += ["--targets-file", targets_file]
     return cmd
 
 
@@ -424,20 +445,45 @@ def _pid_from_output(text) -> "int | None":
     return None
 
 
-def run_excel_recalc_subprocess(path, sheet_name=None, refresh_external=True, row_numbers=None, timeout: int = 600):
+def run_excel_recalc_subprocess(path, sheet_name=None, refresh_external=True, row_numbers=None, timeout: int = 600,
+                                targets=None):
     """Run Excel recalc in a separate, windowless process.
 
     Falls back to in-process `_force_excel_recalc` when the worker fails. After a
     timeout the worker and its private Excel are stopped and no second attempt is
     made (the caller's cache check decides whether to escalate).
+
+    targets: optional {sheet: [rows] | None} to recalc several sheets in one Excel session.
     """
-    cmd = _recalc_command(path, sheet_name, refresh_external, row_numbers)
+    targets_file = None
+    if targets:
+        fd, targets_file = tempfile.mkstemp(suffix=".recalc_targets.json")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({str(k): (list(map(int, v)) if v else None) for k, v in targets.items()}, f)
+    try:
+        _run_recalc_worker(path, sheet_name, refresh_external, row_numbers, timeout, targets, targets_file)
+    finally:
+        if targets_file:
+            try:
+                os.unlink(targets_file)
+            except OSError:
+                pass
+
+
+def _run_recalc_worker(path, sheet_name, refresh_external, row_numbers, timeout, targets, targets_file):
+    def in_process():
+        kw = {"sheet_name": sheet_name, "refresh_external": refresh_external, "row_numbers": row_numbers}
+        if targets:
+            kw["targets"] = targets
+        _force_excel_recalc(path, **kw)
+
+    cmd = _recalc_command(path, sheet_name, refresh_external, row_numbers, targets_file)
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, creationflags=flags)
     except Exception as e:
         logger.exception("Subprocess recalc could not start, falling back to in-process: %s", e)
-        _force_excel_recalc(path, sheet_name=sheet_name, refresh_external=refresh_external, row_numbers=row_numbers)
+        in_process()
         return
     try:
         out, err = proc.communicate(timeout=timeout)
@@ -451,7 +497,7 @@ def run_excel_recalc_subprocess(path, sheet_name=None, refresh_external=True, ro
         logger.warning("Subprocess recalc failed, rc=%s, stderr=%s", proc.returncode, err)
         _kill_excel_pid(_pid_from_output(out), wait_seconds=0.1)
         try:
-            _force_excel_recalc(path, sheet_name=sheet_name, refresh_external=refresh_external, row_numbers=row_numbers)
+            in_process()
         except Exception:
             logger.exception("In-process recalc also failed.")
     else:

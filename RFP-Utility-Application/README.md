@@ -18,6 +18,7 @@ The app is designed for day-to-day operational use with clear UI flows, progress
 
 ## Recent Updates
 
+- "Generate New RFPs – All Agencies" is now the main option; the one-agency flow moved under Advanced.
 - Reliability fixes (no change to outputs, file names, PDF fields or tracker columns):
   - Generating RFPs no longer opens a second MyAgencyPro window. The Excel recalculation runs in a hidden worker (`MyAgencyPro.exe --recalc-worker`, or `utils/recalc_subprocess.py` from source).
   - Excel recalculation uses its own hidden Excel. Your open workbooks are never closed, and that Excel is always shut down, even after an error or timeout.
@@ -75,6 +76,10 @@ Navigation hub for:
 - Supports filtering and generation workflows from tracker data.
 - Writes filled PDFs with progress and status feedback.
 - Integrates tracker-safe save patterns and recalculation handling.
+- **Generate New RFPs – All Agencies** (main button): RFPs for every row marked `N` on every agency sheet in one run. Excel refreshes the new rows of all sheets in one session, and the tracker is saved once. Each agency's PDFs go to its usual folder (`RFPs\<Agency>`) with the usual names, and RFP Prepared is set to `Y`, exactly as when you run that agency alone with "Only new RFPs". A summary lists each agency: generated, no new rows, skipped or error. One agency failing does not stop the others.
+  - Skipped agencies: no VendorID in the Company CSV, no tracker sheet with that VendorID, or several agencies sharing one sheet. For a shared sheet, the agency whose name matches the sheet is used; otherwise use Advanced.
+  - "Skip tracker update" works for both modes: it writes `Tracker_Update_Preview_<Agency>.xlsx` instead of updating the tracker.
+- **Advanced: one agency at a time**: the original flow (agency dropdown, "Only new RFPs", Generate RFPs), unchanged.
 
 ### Merge Invoices
 
@@ -232,7 +237,7 @@ Windows COM modules are stubbed, so the tests run on any OS. On Linux, PySide6 n
 
 ### Validating on Windows
 
-Excel COM cannot run in CI. After building the exe, run Generate with "Only new RFPs" once while one of your own workbooks is open in Excel, and check:
+Excel COM cannot run in CI. After building the exe, run "Generate New RFPs – All Agencies" (and once from Advanced with "Only new RFPs") while one of your own workbooks is open in Excel, and check:
 - no second MyAgencyPro window opens;
 - your workbook stays open;
 - no extra `EXCEL.EXE` is left in Task Manager when the run ends.

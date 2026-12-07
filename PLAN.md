@@ -19,6 +19,7 @@ Source of truth: `PROMPT.MD`. Status legend: [x] done · [~] partial · [ ] open
 - [x] Stage 2 – Outlook-Export: core module, manifest + reconciliation + retry, safe migration, tests.
 - [x] Stage 3 – RFP: regression tests for transformations, safe fixes only.
 - [x] Stage 4 – Macro-Vision + per-project READMEs + final validation sweep.
+- [x] Stage 8 – RFP "Generate New RFPs – All Agencies" as the main option; one Excel session and one tracker save for all agencies; same per-agency output as single-agency "Only new" (equivalence test `tests/test_all_agencies.py`). One-agency flow moved to an Advanced section, unchanged. Owner request.
 - [x] Stage 7 – Outlook-Export run log: scrollbar, follow-latest, filter, next error/warning, copy (`exporter_core/log_buffer.py`). RFP reliability: bugs 23–28 (duplicate app windows, orphan/hijacked Excel, slow "Only new RFPs"); tests `tests/test_reliability_fixes.py`.
 - [x] Stage 6 – File Fresh for large files (preview-first, on-click full processing, Arrow-vectorised cleaning, Excel→CSV quick convert, column shortlist tools); Kronos audits renamed **MySchedule Pro Audits** with Downloads auto-find per export (`audit_suite/downloads.py`, tests `test_downloads.py`).
 - [x] Stage 5 – Audit-Processor: **File Fresh** page (core cleanup, recipes, batch/combine, audit + HR handoff). Tests: `test_file_fresh.py`, `test_file_fresh_ui.py`; browser-checked with Playwright (upload → pick header → clean → ZIP → HR handoff).
@@ -90,6 +91,7 @@ Differences: shared header styling, formula-like text kept as text, per-tool iso
 
 - File Fresh: first worksheet is the default; other sheets are selectable. Dates are not reformatted (flagged only). Recipes match columns by name (case/space-insensitive), so renamed source columns need a fresh recipe.
 
+- RFP all agencies: on Windows, run "Generate New RFPs – All Agencies" on a copy of the real tracker first and compare a few PDFs and the RFP Prepared column with a one-agency run.
 - RFP (bugs 23–25): on Windows, run "Only new RFPs" once from the packaged exe and confirm no second MyAgencyPro window opens and no `EXCEL.EXE` stays in Task Manager afterwards; also with your own Excel workbook open (it must stay open).
 - Outlook COM, Excel COM, Outlook drafts and the Tk/PySide6 GUIs on Windows were not run here (logic tested with fakes; RFP pages smoke-launched offscreen). Steps: `Outlook-Export/README.md` → "Validate on the target Windows PC"; Audit drafts: create one draft per audit type.
 - `Outlook-Export/dist/InboxEmailExporter.exe` is the old v1.5.2 build. It stays compatible with the migrated DB (v1.5.2 only uses `exports`), but rebuild with `py build_v1_5_2.py` to get reconciliation/retry.
