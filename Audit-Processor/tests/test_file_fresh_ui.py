@@ -137,3 +137,44 @@ hr_page.page()
     at = AppTest.from_string(script, default_timeout=60).run()
     assert not at.exception
     assert any("Using the cleaned file from File Fresh: w.xlsx" in i.value for i in at.info)
+
+
+def test_upload_stage_offers_quick_excel_to_csv():
+    import io
+    import pandas as pd
+    bio = io.BytesIO()
+    pd.DataFrame([["A", "B"], [1, 2]]).to_excel(bio, index=False, header=False)
+    at = _app({"book.xlsx": bio.getvalue(), "a.csv": CSV_A}, 1)
+    assert not at.exception
+    labels = [d.proto.label for d in at.get("download_button")]
+    assert "Download CSV" in labels
+    assert any("Quick convert Excel → CSV (1 file)" in e.label for e in at.expander)
+
+
+def _keep(at):
+    return next(m for m in at.multiselect if m.label.startswith("Columns to keep"))
+
+
+def test_columns_select_all_deselect_and_search():
+    wide = ("EE ID,Name,Hours,Dept,Unused\n" + "1,Ann,7,ICU,\n2,Bo,8,ER,\n").encode()
+    at = _app({"w.csv": wide}, 3)
+    assert not at.exception
+    assert _keep(at).value == ["EE ID", "Name", "Hours", "Dept", "Unused"]
+    next(b for b in at.button if b.label == "Deselect all").click().run()
+    assert _keep(at).value == []
+    assert any("Keep at least one column" in e.value for e in at.error)
+    at.text_input(key="ff_col_search").input("e").run()  # matches Name, Hours? no -> Name, Dept, Unused, EE ID
+    add = next(b for b in at.button if b.label.startswith("Add "))
+    add.click().run()
+    assert set(_keep(at).value) == {"EE ID", "Name", "Dept", "Unused"}
+    next(b for b in at.button if b.label == "Drop empty columns").click().run()
+    assert "Unused" not in _keep(at).value
+    next(b for b in at.button if b.label == "Select all").click().run()
+    assert len(_keep(at).value) == 5 and at.session_state["ff_recipe"].columns is None
+
+
+def test_columns_shortlist_becomes_recipe_order():
+    at = _app({"a.csv": CSV_A}, 3)
+    _keep(at).set_value(["Hours", "EE ID"]).run()
+    assert not at.exception
+    assert at.session_state["ff_recipe"].columns == ["Hours", "EE ID"]

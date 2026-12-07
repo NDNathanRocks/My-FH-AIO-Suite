@@ -1,6 +1,13 @@
-"""File Fresh page: Upload → Confirm Table → Choose Columns → Quick Clean → Export."""
+"""File Fresh page: Upload → Confirm Table → Choose Columns → Quick Clean → Export.
+
+Built for big exports: every interactive step works on the first rows of each
+file (``table.HEAD_ROWS``). The whole file is read and cleaned only when a
+download is clicked or the table is sent to another tool.
+"""
 from __future__ import annotations
 
+import hashlib
+from functools import lru_cache
 
 import pandas as pd
 import streamlit as st
@@ -15,43 +22,51 @@ from .common import apply_styles, clear_uploaded_data, hero
 STEPS = ("1. Upload", "2. Confirm table", "3. Choose columns", "4. Quick clean", "5. Export")
 UPLOAD_TYPES = ("csv", "xlsx", "xlsm", "xls")
 PREVIEW_ROWS = 200
+BIG_FILE_ROWS = 100_000
 READY, REVIEW, DONE = "Ready", "Needs Review", "Completed"
 STATE_KEYS = ("ff_stage", "ff_uploads", "ff_files", "ff_recipe", "ff_gen", "ff_recipe_id", "ff_setup_file",
-              "ff_handoff_hr", "ff_handoff_msg")
+              "ff_handoff_hr", "ff_pending_order", "ff_col_search")
+STATE_PREFIXES = ("ff_hdr_", "ff_pick_", "ff_cols_", "ff_sheet_", "ff_keep_")
 
 
 def clear_file_fresh_data() -> None:
     """Forget every File Fresh upload, recipe and result for this browser session."""
     for key in list(st.session_state):
-        if key in STATE_KEYS or str(key).startswith(("ff_hdr_", "ff_pick_", "ff_cols_", "ff_sheet_")):
+        if key in STATE_KEYS or str(key).startswith(STATE_PREFIXES):
             st.session_state.pop(key, None)
+    _full_clean.cache_clear()
 
 
-# ---- cached heavy work (in memory only; ttl matches the rest of the app) ----
+# ---- cached work: previews (small) via st.cache_data; arguments starting with "_" are not hashed ----
 
-@st.cache_data(show_spinner=False, max_entries=12, ttl=3600)
-def _sheets(name: str, data: bytes) -> list[str]:
-    return table.sheet_names(MemoryUpload(name, data))
-
-
-@st.cache_data(show_spinner=False, max_entries=12, ttl=3600)
-def _raw(name: str, data: bytes, sheet: str | None) -> list[list[object]]:
-    return table.read_sheet_raw(MemoryUpload(name, data), sheet)
+@st.cache_data(show_spinner=False, max_entries=24, ttl=3600)
+def _sheets(digest: str, _upload: MemoryUpload) -> list[str]:
+    return table.sheet_names(_upload)
 
 
 @st.cache_data(show_spinner=False, max_entries=24, ttl=3600)
-def _cleaned(name: str, data: bytes, sheet: str | None, header_row: int, recipe_json: str):
-    raw = _raw(name, data, sheet)
-    original = table.build_table(raw, header_row)
+def _head(digest: str, sheet: str | None, _upload: MemoryUpload) -> list[list[object]]:
+    return table.read_head(_upload, sheet)
+
+
+@st.cache_data(show_spinner=False, max_entries=24, ttl=3600)
+def _row_estimate(digest: str, sheet: str | None, _upload: MemoryUpload) -> int | None:
+    return table.estimate_rows(_upload, sheet)
+
+
+@st.cache_data(show_spinner=False, max_entries=48, ttl=3600)
+def _preview(digest: str, sheet: str | None, header_row: int, recipe_json: str, _upload: MemoryUpload):
+    original = table.build_table(_head(digest, sheet, _upload), header_row)
     out, report = cleaning.apply_recipe(original, cleaning.Recipe.from_json(recipe_json))
     left = out.copy()
     left.attrs["duplicate_headers"] = []  # already renamed; not a remaining issue
     return original, out, report, cleaning.suggestions(original), cleaning.suggestions(left)
 
 
-@st.cache_data(show_spinner=False, max_entries=24, ttl=3600)
-def _export_bytes(name: str, data: bytes, sheet: str | None, header_row: int, recipe_json: str, fmt: str) -> bytes:
-    return export.render(_cleaned(name, data, sheet, header_row, recipe_json)[1], fmt)
+@lru_cache(maxsize=2)
+def _full_clean(upload: MemoryUpload, sheet: str | None, header_row: int, recipe_json: str):
+    """Whole file, cleaned. Plain LRU (not st.cache_data) so download callbacks can use it off-thread."""
+    return cleaning.apply_recipe(table.read_table(upload, sheet, header_row), cleaning.Recipe.from_json(recipe_json))
 
 
 # ---- state helpers ----
@@ -68,6 +83,13 @@ def _uploads() -> dict[str, MemoryUpload]:
     return st.session_state.setdefault("ff_uploads", {})
 
 
+def _digest(name: str) -> str:
+    info = _files()[name]
+    if "digest" not in info:
+        info["digest"] = hashlib.sha1(_uploads()[name].data).hexdigest()
+    return info["digest"]
+
+
 def _go(stage: int) -> None:
     st.session_state["ff_stage"] = stage
 
@@ -76,19 +98,34 @@ def _sheet_of(name: str) -> str | None:
     return _files()[name].get("sheet")
 
 
+def _head_of(name: str) -> list[list[object]]:
+    return _head(_digest(name), _sheet_of(name), _uploads()[name])
+
+
+def _rows_of(name: str) -> int | None:
+    return _row_estimate(_digest(name), _sheet_of(name), _uploads()[name])
+
+
 def _header_state(name: str):
-    """(raw rows, 0-based header row, guessed row, confidence) for a file."""
-    upload, sheet = _uploads()[name], _sheet_of(name)
-    raw = _raw(name, upload.data, sheet)
+    """(preview rows, 0-based header row, guessed row, confidence) for a file."""
+    raw, sheet = _head_of(name), _sheet_of(name)
     guess, confidence = table.guess_header_row(raw)
     chosen = st.session_state.get(f"ff_hdr_{name}_{sheet}", guess + 1) - 1
     return raw, min(max(chosen, 0), max(len(raw) - 1, 0)), guess, confidence
 
 
+def _header_row(name: str) -> int:
+    return _header_state(name)[1]
+
+
 def _result(name: str):
-    upload, sheet = _uploads()[name], _sheet_of(name)
-    _, header_row, _, _ = _header_state(name)
-    return _cleaned(name, upload.data, sheet, header_row, _recipe().to_json())
+    """Preview (first rows only): original, cleaned, report, notes before, notes left."""
+    return _preview(_digest(name), _sheet_of(name), _header_row(name), _recipe().to_json(), _uploads()[name])
+
+
+def _full_job(name: str):
+    """Arguments for _full_clean, captured now so a download callback needs no session state."""
+    return _uploads()[name], _sheet_of(name), _header_row(name), _recipe().to_json()
 
 
 def _status(name: str) -> str:
@@ -102,6 +139,16 @@ def _status(name: str) -> str:
         return REVIEW if _result(name)[4] else READY
     except (InputFileError, ValueError):
         return REVIEW
+
+
+def _is_partial(name: str) -> bool:
+    rows = _rows_of(name)
+    return rows is None or rows > len(_head_of(name))
+
+
+def _rows_text(name: str) -> str:
+    rows = _rows_of(name)
+    return "?" if rows is None else f"{rows:,}"
 
 
 def _show(frame: pd.DataFrame, **kwargs) -> None:
@@ -128,7 +175,35 @@ def _nav(stage: int, can_next: bool = True, next_label: str = "Next →") -> Non
         st.rerun()
 
 
-# ---- stage 1: upload ----
+# ---- stage 1: upload (+ quick Excel → CSV) ----
+
+def _converter(upload: MemoryUpload, sheet: str | None):
+    return lambda: export.convert_to_csv(upload, sheet)
+
+
+def _zip_converter(jobs: list[tuple[str, MemoryUpload, str | None]]):
+    return lambda: export.zip_files({out: export.convert_to_csv(up, sh) for out, up, sh in jobs})
+
+
+def _quick_convert(names: list[str]) -> None:
+    excel = [n for n in names if not n.lower().endswith(".csv")]
+    if not excel:
+        return
+    with st.expander(f"Quick convert Excel → CSV ({len(excel)} file{'s' if len(excel) > 1 else ''})"):
+        st.caption("Converts the whole sheet exactly as it is: no header detection, no cleaning. "
+                   "The CSV is built when you click Download.")
+        jobs = []
+        for name in excel:
+            out = export.fresh_name(name, "csv", suffix="")
+            jobs.append((out, _uploads()[name], _sheet_of(name)))
+            a, b = st.columns([4, 1.4], vertical_alignment="center")
+            a.write(f"**{name}** · sheet *{_sheet_of(name)}* · ≈{_rows_text(name)} rows")
+            b.download_button("Download CSV", _converter(_uploads()[name], _sheet_of(name)), out, "text/csv",
+                              key=f"ff_conv_{name}", width="stretch")
+        if len(jobs) > 1:
+            st.download_button("Download all as CSV (ZIP)", _zip_converter(jobs), "Converted CSV files.zip", "application/zip",
+                               key="ff_conv_all")
+
 
 def _stage_upload() -> None:
     uploaded = st.file_uploader("Drop one or more Excel / CSV files", type=list(UPLOAD_TYPES), accept_multiple_files=True, key="ff_uploader")
@@ -143,22 +218,24 @@ def _stage_upload() -> None:
             _uploads()[upload.name] = upload
             _files()[upload.name] = {"sheet": None, "confirmed": False, "completed": False}
     if not _uploads():
-        st.info("Upload a file to find its table, pick columns, tidy it up and export it.")
+        st.info("Upload a file to find its table, pick columns, tidy it up and export it. Big files are fine: "
+                "the steps work on a preview of the first rows and the full file is processed when you download.")
         return
     rows = []
     for name in list(_uploads()):
         try:
-            sheets = _sheets(name, _uploads()[name].data)
+            sheets = _sheets(_digest(name), _uploads()[name])
             if _files()[name]["sheet"] not in sheets:
                 _files()[name]["sheet"] = sheets[0]
-            raw, header_row, _, _ = _header_state(name)
-            rows.append({"File": name, "Sheet": _sheet_of(name), "Header row": header_row + 1, "Rows": max(len(raw) - header_row - 1, 0), "Status": _status(name)})
+            rows.append({"File": name, "Sheet": _sheet_of(name), "Size": f"{len(_uploads()[name].data) / 1_048_576:,.1f} MB",
+                         "Rows (approx.)": _rows_text(name), "Header row": _header_row(name) + 1, "Status": _status(name)})
         except (InputFileError, ValueError) as exc:
             st.error(f"{name}: {exc}")
             _uploads().pop(name, None)
             _files().pop(name, None)
     if rows:
         _show(pd.DataFrame(rows))
+    _quick_convert(list(_uploads()))
     if st.button("Remove all files"):
         clear_file_fresh_data()
         st.rerun()
@@ -185,7 +262,7 @@ def _file_picker(label: str, key: str) -> str:
 
 def _stage_confirm() -> None:
     name = _file_picker("File", "ff_confirm_file")
-    sheets = _sheets(name, _uploads()[name].data)
+    sheets = _sheets(_digest(name), _uploads()[name])
     if len(sheets) > 1:
         _files()[name]["sheet"] = st.selectbox("Worksheet", sheets, index=sheets.index(_sheet_of(name)), key=f"ff_sheet_{name}")
     sheet = _sheet_of(name)
@@ -195,21 +272,22 @@ def _stage_confirm() -> None:
     else:
         st.warning("I'm not sure where the table starts. Click the header row in the preview.")
     scan = raw[:table.SCAN_ROWS]
-    width = max((len(r) for r in scan), default=1)
-    preview = pd.DataFrame([[("" if v is None or (not isinstance(v, str) and pd.isna(v)) else str(v)) for v in r] + [""] * (width - len(r)) for r in scan],
+    width = min(max((len(r) for r in scan), default=1), 60)
+    preview = pd.DataFrame([[("" if v is None or (not isinstance(v, str) and pd.isna(v)) else str(v)) for v in r[:width]] + [""] * (width - len(r[:width])) for r in scan],
                            columns=[get_column_letter(i + 1) for i in range(width)])
     preview.insert(0, "Row", range(1, len(scan) + 1))
     styled = preview.style.apply(lambda _row: ["background-color:#DCEBF6;font-weight:700" if _row["Row"] == header_row + 1 else "" for _ in _row], axis=1)
     pick_key = f"ff_pick_{name}_{sheet}"
     st.dataframe(styled, width="stretch", hide_index=True, key=pick_key, on_select=lambda: _pick_header(name, sheet, pick_key),
                  selection_mode="single-row", height=330)
+    st.caption(f"Showing the first {len(scan)} rows" + (f" and {width} columns" if width == 60 else "") + f" of ≈{_rows_text(name)}.")
     hdr_key = f"ff_hdr_{name}_{sheet}"
     st.session_state.setdefault(hdr_key, guess + 1)
-    st.number_input("Header row number", min_value=1, max_value=max(len(raw), 1), step=1, key=hdr_key,
+    st.number_input("Header row number", min_value=1, max_value=max(min(len(raw), table.SCAN_ROWS), 1), step=1, key=hdr_key,
                     on_change=_confirm_on_change, args=(name,), help="Same as clicking the row above.")
     try:
         frame = table.build_table(raw, header_row)
-        st.caption(f"{len(frame):,} data row(s) · {len(frame.columns)} column(s): " + ", ".join(map(str, frame.columns[:12])) + ("…" if len(frame.columns) > 12 else ""))
+        st.caption(f"{len(frame.columns)} column(s): " + ", ".join(map(str, frame.columns[:12])) + ("…" if len(frame.columns) > 12 else ""))
     except InputFileError as exc:
         st.error(str(exc))
     if not _files()[name].get("confirmed") and st.button("Looks right ✓", key=f"ff_ok_{name}"):
@@ -218,55 +296,22 @@ def _stage_confirm() -> None:
     _nav(2)
 
 
-# ---- stage 3: choose columns ----
+# ---- stage 3: choose columns (built for wide files) ----
 
-def _columns_editor_df(setup: str) -> pd.DataFrame:
-    """Starting grid for the setup file, honouring a loaded recipe."""
-    _, header_row, _, _ = _header_state(setup)
-    columns = [str(c) for c in table.build_table(_raw(setup, _uploads()[setup].data, _sheet_of(setup)), header_row).columns]
-    recipe = _recipe()
-    ordered, keep = columns, {c: True for c in columns}
-    if recipe.columns is not None:
-        wanted, _ = cleaning._resolve(pd.DataFrame(columns=columns), recipe.columns)
-        ordered = wanted + [c for c in columns if c not in wanted]
-        keep = {c: c in wanted for c in columns}
-    rename_lookup = {cleaning.normalize_header(k): v for k, v in recipe.renames.items()}
-    return pd.DataFrame({"Keep": [keep[c] for c in ordered], "Order": list(range(1, len(ordered) + 1)), "Column": ordered,
-                         "Rename to": [rename_lookup.get(cleaning.normalize_header(c), "") for c in ordered]})
+def _set_keep(keep_key: str, columns: list[str]) -> None:
+    st.session_state[keep_key] = list(columns)
 
 
-def _stage_columns() -> None:
-    names = list(_uploads())
-    setup = st.selectbox("Set up columns using", names, key="ff_setup_file") if len(names) > 1 else names[0]
-    if len(names) > 1:
-        st.caption("Your choices become a recipe that is applied to every file with matching column names.")
-    gen = st.session_state.get("ff_gen", 0)
-    editor_key = f"ff_cols_{setup}_{gen}"
-    grid_key = f"{editor_key}_grid"
-    if grid_key not in st.session_state:
-        st.session_state[grid_key] = _columns_editor_df(setup)
-    edited = st.data_editor(
-        st.session_state[grid_key], key=editor_key, hide_index=True, width="stretch", disabled=["Column"], num_rows="fixed",
-        column_config={"Keep": st.column_config.CheckboxColumn(help="Untick to leave this column out"),
-                       "Order": st.column_config.NumberColumn(min_value=1, step=1, help="Lower numbers come first"),
-                       "Rename to": st.column_config.TextColumn(help="Leave empty to keep the original name")})
-    kept = edited[edited["Keep"]].sort_values("Order", kind="stable")
-    original_order = list(st.session_state[grid_key]["Column"])
-    all_in_order = list(kept["Column"]) == original_order  # every column kept, same order
-    renames = {c: r.strip() for c, r in zip(edited["Column"], edited["Rename to"]) if isinstance(r, str) and r.strip() and r.strip() != c}
-    recipe = _recipe()
-    recipe.columns = None if (all_in_order and not renames) else list(kept["Column"])
-    recipe.renames = renames
-    final_names = [renames.get(c, c) for c in kept["Column"]]
-    problem = ""
-    if not len(kept):
-        problem = "Keep at least one column."
-    elif len({n.casefold() for n in final_names}) != len(final_names):
-        problem = "Two columns would end up with the same name. Rename one of them."
-    if problem:
-        st.error(problem)
-    else:
-        st.caption(f"{len(kept)} of {len(edited)} column(s) kept: " + ", ".join(final_names[:10]) + ("…" if len(final_names) > 10 else ""))
+def _add_keep(keep_key: str, columns: list[str]) -> None:
+    current = list(st.session_state.get(keep_key, []))
+    st.session_state[keep_key] = current + [c for c in columns if c not in current]
+
+
+def _drop_keep(keep_key: str, columns: list[str]) -> None:
+    st.session_state[keep_key] = [c for c in st.session_state.get(keep_key, []) if c not in set(columns)]
+
+
+def _load_recipe(gen: int) -> None:
     with st.expander("Saved recipes"):
         loaded = st.file_uploader("Load a recipe (.json)", type=["json"], key="ff_recipe_upload")
         if loaded is not None and st.session_state.get("ff_recipe_id") != loaded.file_id:
@@ -277,7 +322,80 @@ def _stage_columns() -> None:
                 st.rerun()
             except ValueError as exc:
                 st.error(str(exc))
-        st.download_button("Save this recipe", recipe.to_json(), "File Fresh recipe.json", "application/json", key="ff_save_recipe_cols")
+        st.download_button("Save this recipe", _recipe().to_json(), "File Fresh recipe.json", "application/json", key="ff_save_recipe_cols")
+
+
+def _stage_columns() -> None:
+    gen = st.session_state.get("ff_gen", 0)
+    _load_recipe(gen)
+    names = list(_uploads())
+    setup = st.selectbox("Set up columns using", names, key="ff_setup_file") if len(names) > 1 else names[0]
+    if len(names) > 1:
+        st.caption("Your choices become a recipe that is applied to every file with matching column names.")
+    original = _result(setup)[0]
+    columns = [str(c) for c in original.columns]
+    recipe = _recipe()
+
+    keep_key = f"ff_keep_{setup}_{gen}"
+    pending = st.session_state.pop("ff_pending_order", None)
+    if pending and pending[0] == keep_key:
+        st.session_state[keep_key] = pending[1]  # order changed in the grid below on the last run
+    if keep_key not in st.session_state:
+        st.session_state[keep_key] = cleaning._resolve(original, recipe.columns)[0] if recipe.columns is not None else list(columns)
+
+    profile = cleaning.column_profile(original)
+    query = st.text_input("Find columns", key="ff_col_search", placeholder="Type part of a column name or an example value…")
+    if query:
+        q = query.casefold()
+        profile = profile[profile["Column"].str.casefold().str.contains(q, regex=False) | profile["Example"].str.casefold().str.contains(q, regex=False)]
+    matches = list(profile["Column"])
+    with_data = list(cleaning.column_profile(original).query("Filled > 0")["Column"])
+
+    b = st.columns(5)
+    b[0].button("Select all", on_click=_set_keep, args=(keep_key, columns), width="stretch")
+    b[1].button("Deselect all", on_click=_set_keep, args=(keep_key, []), width="stretch")
+    b[2].button(f"Add {len(matches)} found" if query else "Add found", on_click=_add_keep, args=(keep_key, matches), disabled=not query, width="stretch")
+    b[3].button(f"Remove {len(matches)} found" if query else "Remove found", on_click=_drop_keep, args=(keep_key, matches), disabled=not query, width="stretch")
+    b[4].button("Drop empty columns", on_click=_set_keep, args=(keep_key, [c for c in st.session_state[keep_key] if c in with_data] or with_data),
+                width="stretch", help="Drops columns that are empty in the preview.")
+
+    kept_now = set(st.session_state[keep_key])
+    shown = profile.assign(Keep=profile["Column"].isin(kept_now))[["Keep", "Column", "Filled", "Example"]]
+    st.dataframe(shown, width="stretch", hide_index=True, height=min(38 + 35 * max(len(shown), 1), 300),
+                 column_config={"Keep": st.column_config.CheckboxColumn(width="small"),
+                                "Filled": st.column_config.ProgressColumn("Filled (preview)", format="%d%%", min_value=0, max_value=100, width="small")})
+    st.caption(f"{len(matches)} of {len(columns)} column(s) shown · {len(kept_now)} kept · tick boxes are read-only: use the buttons or the list below")
+
+    kept = st.multiselect("Columns to keep (in this order)", columns, key=keep_key, placeholder="Pick the columns you need…")
+
+    renames: dict[str, str] = {}
+    final = list(kept)
+    if kept:
+        with st.expander(f"Reorder or rename the {len(kept)} kept column(s)", expanded=len(kept) <= 15):
+            start = list(kept)
+            lookup = {cleaning.normalize_header(k): v for k, v in recipe.renames.items()}
+            grid = pd.DataFrame({"Order": range(1, len(start) + 1), "Column": start,
+                                 "Rename to": [lookup.get(cleaning.normalize_header(c), "") for c in start]})
+            edited = st.data_editor(grid, key=f"ff_cols_{gen}_{hashlib.sha1('|'.join(start).encode()).hexdigest()[:12]}",
+                                    hide_index=True, width="stretch", disabled=["Column"], num_rows="fixed",
+                                    column_config={"Order": st.column_config.NumberColumn(min_value=1, step=1, help="Lower numbers come first"),
+                                                   "Rename to": st.column_config.TextColumn(help="Leave empty to keep the original name")})
+            final = list(edited.sort_values("Order", kind="stable")["Column"])
+            if final != start:  # show the new order in the "keep" list too
+                st.session_state["ff_pending_order"] = (keep_key, final)
+                st.rerun()
+            renames = {c: r.strip() for c, r in zip(edited["Column"], edited["Rename to"]) if isinstance(r, str) and r.strip() and r.strip() != c}
+    recipe.columns = None if (final == columns and not renames) else final
+    recipe.renames = renames
+
+    final_names = [renames.get(c, c) for c in final]
+    problem = ""
+    if not final:
+        problem = "Keep at least one column."
+    elif len({n.casefold() for n in final_names}) != len(final_names):
+        problem = "Two columns would end up with the same name. Rename one of them."
+    if problem:
+        st.error(problem)
     _nav(3, can_next=not problem)
 
 
@@ -286,7 +404,8 @@ def _stage_columns() -> None:
 def _stage_clean() -> None:
     recipe = _recipe()
     name = _file_picker("Preview file", "ff_clean_file")
-    original, _, _, before_notes, _ = _result(name)  # original table + notes do not depend on the recipe
+    original, first_clean, _, before_notes, _ = _result(name)  # original table + notes do not depend on the cleaning options
+    kept_cols = [str(c) for c in (cleaning._resolve(original, recipe.columns)[0] if recipe.columns is not None else original.columns)]
     left, right = st.columns([1, 1], gap="large")
     with left:
         st.markdown("**Tidy up**")
@@ -296,9 +415,8 @@ def _stage_clean() -> None:
         recipe.drop_repeated_headers = st.checkbox("Remove repeated header rows", value=recipe.drop_repeated_headers)
         recipe.drop_duplicates = st.checkbox("Remove duplicate rows", value=recipe.drop_duplicates)
         if recipe.drop_duplicates:
-            options = [str(c) for c in original.columns]
-            current = cleaning._resolve(original, recipe.duplicate_columns)[0] if recipe.duplicate_columns else []
-            chosen = st.multiselect("Only compare these columns (empty = whole row)", options, default=current)
+            current = [c for c in (cleaning._resolve(original, recipe.duplicate_columns)[0] if recipe.duplicate_columns else []) if c in kept_cols]
+            chosen = st.multiselect("Only compare these columns (empty = whole row)", kept_cols, default=current)
             recipe.duplicate_columns = chosen or None
     with right:
         st.markdown("**Smart suggestions**")
@@ -306,7 +424,7 @@ def _stage_clean() -> None:
             for note in before_notes:
                 st.markdown(f"- {note}")
         else:
-            st.success("Nothing to flag in this file.")
+            st.success("Nothing to flag in the preview.")
     with st.expander("Quick fixes (find & replace)"):
         for i, rule in enumerate(list(recipe.replacements)):
             a, b = st.columns([6, 1], vertical_alignment="center")
@@ -317,7 +435,7 @@ def _stage_clean() -> None:
                 st.rerun()
         with st.form("ff_replace_form", clear_on_submit=True):
             c1, c2, c3, c4 = st.columns(4)
-            column = c1.selectbox("Column", [str(c) for c in original.columns])
+            column = c1.selectbox("Column", kept_cols)
             find, repl = c2.text_input("Find"), c3.text_input("Replace with")
             whole = c4.checkbox("Whole cell only", value=True)
             if st.form_submit_button("Add fix") and find:
@@ -325,6 +443,9 @@ def _stage_clean() -> None:
                 st.rerun()
     _, cleaned, report, _, _ = _result(name)  # after the controls above have updated the recipe
     st.markdown("---")
+    if _is_partial(name):
+        st.caption(f"Preview of the first {report.rows_in:,} data rows (file ≈{_rows_text(name)} rows). "
+                   "The whole file is cleaned with these settings when you download.")
     cols = st.columns(4)
     cols[0].metric("Rows in", f"{report.rows_in:,}")
     cols[1].metric("Rows out", f"{report.rows_out:,}")
@@ -341,12 +462,28 @@ def _stage_clean() -> None:
     _nav(4, next_label="Export →")
 
 
-# ---- stage 5: export + handoff ----
+# ---- stage 5: export + handoff (full file is processed only here, on click) ----
 
 def _mark_completed(names: list[str]) -> None:
     for name in names:
         if name in _files():
             _files()[name]["completed"] = True
+
+
+def _file_bytes(job, fmt: str):
+    return lambda: export.render(_full_clean(*job)[0], fmt)
+
+
+def _zip_bytes(jobs: dict[str, tuple], fmt: str):
+    return lambda: export.zip_files({out: export.render(_full_clean(*job)[0], fmt) for out, job in jobs.items()})
+
+
+def _combined_frame(jobs: dict[str, tuple], add_source: bool) -> pd.DataFrame:
+    return combine.combine({name: _full_clean(*job)[0] for name, job in jobs.items()}, add_source=add_source)
+
+
+def _combined_bytes(jobs: dict[str, tuple], add_source: bool, fmt: str):
+    return lambda: export.render(_combined_frame(jobs, add_source), fmt)
 
 
 def _hand_to_audits(target: handoff.AuditTarget, name: str, frame: pd.DataFrame, source_names: list[str]) -> None:
@@ -364,58 +501,62 @@ def _hand_to_audits(target: handoff.AuditTarget, name: str, frame: pd.DataFrame,
 
 def _stage_export() -> None:
     names = list(_uploads())
-    fmt = st.radio("Format", ["xlsx", "csv"], horizontal=True, format_func=lambda f: "Excel (.xlsx)" if f == "xlsx" else "CSV (.csv)")
+    big = any((_rows_of(n) or 0) > BIG_FILE_ROWS for n in names)
+    fmt = st.radio("Format", ["csv", "xlsx"] if big else ["xlsx", "csv"], horizontal=True,
+                   format_func=lambda f: "Excel (.xlsx)" if f == "xlsx" else "CSV (.csv)")
+    if big and fmt == "xlsx":
+        st.info("Large file: Excel output can take a while. CSV is much faster and opens in Excel too.")
     mime = XLSX_MIME if fmt == "xlsx" else "text/csv"
-    recipe_json = _recipe().to_json()
-    outputs: dict[str, bytes] = {}
-    frames: dict[str, pd.DataFrame] = {}
+    jobs: dict[str, tuple] = {}
+    st.markdown("**Your files**")
+    st.caption("Each file is read in full and cleaned when you click Download.")
     for name in names:
         try:
-            _, header_row, _, _ = _header_state(name)
-            data, sheet = _uploads()[name].data, _sheet_of(name)
-            frames[name] = _result(name)[1]
-            outputs[export.fresh_name(name, fmt)] = _export_bytes(name, data, sheet, header_row, recipe_json, fmt)
+            original, cleaned, report, _, _ = _result(name)
         except (InputFileError, ValueError) as exc:
             st.error(f"{name}: {exc}")
-    st.markdown("**Your files**")
-    for (out_name, payload), name in zip(outputs.items(), frames):
-        report = _result(name)[2]
+            continue
+        jobs[name] = _full_job(name)
+        out_name = export.fresh_name(name, fmt)
         a, b, c = st.columns([4, 3, 1.6], vertical_alignment="center")
         a.write(f"**{out_name}**")
-        b.caption(f"{_status(name)} · {report.rows_out:,} row(s) × {len(frames[name].columns)} column(s)" + (f" · missing: {', '.join(report.missing_columns)}" if report.missing_columns else ""))
-        c.download_button("Download", payload, out_name, mime, key=f"ff_dl_{name}", on_click=_mark_completed, args=([name],), width="stretch")
-    if len(outputs) > 1:
-        st.download_button("Download all (ZIP)", export.zip_files(outputs), "File Fresh - cleaned files.zip", "application/zip",
-                           on_click=_mark_completed, args=(list(frames),), type="primary")
-    combined = None
-    if len(frames) > 1:
-        ok, why = combine.can_combine(frames)
-        with st.expander("Quick Combine", expanded=ok):
-            if not ok:
+        size = f"≈{_rows_text(name)} rows in" if _is_partial(name) else f"{report.rows_out:,} row(s)"
+        b.caption(f"{_status(name)} · {size} · {len(cleaned.columns)} column(s)" + (f" · missing: {', '.join(report.missing_columns)}" if report.missing_columns else ""))
+        c.download_button("Download", _file_bytes(jobs[name], fmt), out_name, mime, key=f"ff_dl_{name}",
+                          on_click=_mark_completed, args=([name],), width="stretch")
+    if len(jobs) > 1:
+        st.download_button("Download all (ZIP)", _zip_bytes({export.fresh_name(n, fmt): j for n, j in jobs.items()}, fmt),
+                           "File Fresh - cleaned files.zip", "application/zip", on_click=_mark_completed, args=(list(jobs),), type="primary")
+    previews = {n: _result(n)[1] for n in jobs}
+    can_join = False
+    add_source = True
+    if len(jobs) > 1:
+        can_join, why = combine.can_combine(previews)
+        with st.expander("Quick Combine", expanded=can_join):
+            if not can_join:
                 st.info("These files can't be merged yet: " + why)
             else:
                 add_source = st.checkbox("Add a 'Source File' column", value=True)
-                combined = combine.combine(frames, add_source=add_source)
-                st.caption(f"{len(combined):,} row(s) from {len(frames)} file(s).")
                 label = f"Combined - Fresh.{fmt}"
-                st.download_button(f"Download {label}", export.render(combined, fmt), label, mime, key="ff_dl_combined",
-                                   on_click=_mark_completed, args=(list(frames),))
+                st.caption("All files are stacked into one table using the first file's column order.")
+                st.download_button(f"Download {label}", _combined_bytes(jobs, add_source, fmt), label, mime, key="ff_dl_combined",
+                                   on_click=_mark_completed, args=(list(jobs),))
     with st.expander("Continue in another tool"):
-        sources = dict(frames)
-        if combined is not None:
-            sources["Combined"] = combined
-        source = st.selectbox("Send", list(sources), key="ff_handoff_source")
+        sources = list(jobs) + (["Combined"] if can_join else [])
+        source = st.selectbox("Send", sources, key="ff_handoff_source")
         send_name = "Combined - Fresh.xlsx" if source == "Combined" else export.fresh_name(source, "xlsx")
-        source_names = list(frames) if source == "Combined" else [source]
+        source_names = list(jobs) if source == "Combined" else [source]
         targets = handoff.audit_targets()
         choice = st.selectbox("To", ["HR Data Toolbox (working file)"] + [t.label for t in targets], key="ff_handoff_target")
         if st.button("Send and open", type="primary"):
+            with st.spinner("Cleaning the full file…"):
+                frame = _combined_frame(jobs, add_source) if source == "Combined" else _full_clean(*jobs[source])[0]
             if choice.startswith("HR Data Toolbox"):
-                handoff.to_hr_working_file(st.session_state, send_name, sources[source])
+                handoff.to_hr_working_file(st.session_state, send_name, frame)
                 _mark_completed(source_names)
                 st.switch_page(st.session_state["_pages"]["hr"])
             else:
-                _hand_to_audits(next(t for t in targets if t.label == choice), send_name, sources[source], source_names)
+                _hand_to_audits(next(t for t in targets if t.label == choice), send_name, frame, source_names)
                 st.switch_page(st.session_state["_pages"]["audits"])
         st.caption("The cleaned table is passed in memory; nothing is written to disk.")
     st.download_button("Save this recipe for next time", _recipe().to_json(), "File Fresh recipe.json", "application/json", key="ff_save_recipe_export")

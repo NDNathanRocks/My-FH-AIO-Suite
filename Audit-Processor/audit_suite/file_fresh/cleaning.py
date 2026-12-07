@@ -6,7 +6,10 @@ import re
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 
+import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
 
 from ..common.text import clean_text, normalize_header
 
@@ -73,10 +76,108 @@ def _blank(value) -> bool:
     return not clean_text(value)
 
 
+def _arrow_strings(col: pd.Series):
+    """Arrow string array (nulls for NA) when every cell is text/NA, else None."""
+    try:
+        return pa.array(col.to_numpy(dtype=object), type=pa.string(), from_pandas=True)
+    except (pa.ArrowTypeError, pa.ArrowInvalid, TypeError):
+        return None
+
+
+def _unique_text(col: pd.Series):
+    """Factorise a mixed-type column so text work runs once per distinct value.
+
+    Returns (codes, original uniques, arrow text of uniques); code -1 means blank/NA.
+    """
+    codes, uniques = pd.factorize(col, use_na_sentinel=True)
+    texts = pa.array([u if isinstance(u, str) else str(u) for u in uniques], pa.string())
+    return codes, uniques, texts
+
+
+def _take(values: np.ndarray, codes: np.ndarray, fill):
+    """values[codes] with ``fill`` where code is -1."""
+    if not len(values):
+        return np.full(len(codes), fill, dtype=object)
+    out = values[np.where(codes >= 0, codes, 0)].astype(object)
+    out[codes < 0] = fill
+    return out
+
+
+def _np(arr) -> np.ndarray:
+    return arr.to_numpy(zero_copy_only=False)
+
+
+def _blank_series(col: pd.Series) -> pd.Series:
+    """Vectorised blank test: None/NaN or whitespace-only text."""
+    arr = _arrow_strings(col)
+    if arr is not None:
+        blank = pc.fill_null(pc.equal(pc.utf8_trim_whitespace(arr), ""), True)
+        return pd.Series(_np(blank).astype(bool), index=col.index)
+    codes, _, texts = _unique_text(col)
+    blank_u = _np(pc.equal(pc.utf8_trim_whitespace(texts), "")).astype(bool)
+    return pd.Series(_take(blank_u, codes, True).astype(bool), index=col.index)
+
+
+def _collapse(arr, pattern: str, probe: str):
+    """Regex-collapse runs of whitespace only when some cell needs it (the regex is the slow part)."""
+    if pc.any(pc.match_substring_regex(arr, probe)).as_py():
+        return pc.replace_substring_regex(arr, pattern, " ")
+    return arr
+
+
+def _normalize_arrow(arr):
+    return pc.utf8_lower(pc.utf8_trim_whitespace(_collapse(arr, r"\s+", r"\s\s|[^\S ]")))
+
+
+def _norm_series(col: pd.Series) -> pd.Series:
+    """normalize_header() for a whole column (blank -> "")."""
+    arr = _arrow_strings(col)
+    if arr is not None:
+        return pd.Series(_np(pc.fill_null(_normalize_arrow(arr), "")).astype(object), index=col.index)
+    codes, _, texts = _unique_text(col)
+    return pd.Series(_take(_np(_normalize_arrow(texts)), codes, ""), index=col.index)
+
+
+def _trim_arrow(arr):
+    return pc.utf8_trim_whitespace(_collapse(arr, "[ \t\u00a0]+", "  |[\t\u00a0]"))
+
+
+def _trim_column(col: pd.Series) -> tuple[pd.Series, int]:
+    """Collapse runs of spaces/tabs/nbsp and strip text cells. -> (new column, cells changed)."""
+    arr = _arrow_strings(col)
+    if arr is not None:
+        trimmed = _trim_arrow(arr)
+        changed = _np(pc.fill_null(pc.not_equal(trimmed, arr), False)).astype(bool)
+        if not changed.any():
+            return col, 0
+        values = col.to_numpy(dtype=object, copy=True)
+        values[changed] = _np(trimmed).astype(object)[changed]
+        return pd.Series(values, index=col.index, dtype=object, name=col.name), int(changed.sum())
+    codes, uniques, texts = _unique_text(col)
+    if not len(uniques):
+        return col, 0
+    is_str = np.array([isinstance(u, str) for u in uniques], dtype=bool)
+    trimmed = _np(_trim_arrow(texts))
+    changed_u = is_str & (trimmed != _np(texts))
+    changed = _take(changed_u, codes, False).astype(bool)
+    if not changed.any():
+        return col, 0
+    values = col.to_numpy(dtype=object, copy=True)
+    values[changed] = _take(trimmed.astype(object), codes, None)[changed]
+    return pd.Series(values, index=col.index, dtype=object, name=col.name), int(changed.sum())
+
+
 def _blank_mask(frame: pd.DataFrame) -> pd.Series:
     if frame.empty or not len(frame.columns):
         return pd.Series(False, index=frame.index)
-    return frame.apply(lambda col: col.map(_blank)).all(axis=1)
+    mask = pd.Series(True, index=frame.index)
+    for c in frame.columns:
+        mask &= _blank_series(frame[c])
+    return mask
+
+
+def _str_mask(col: pd.Series) -> pd.Series:
+    return col.map(lambda v: isinstance(v, str)).astype(bool)
 
 
 def _resolve(frame: pd.DataFrame, names: list[str]) -> tuple[list[str], list[str]]:
@@ -90,26 +191,32 @@ def _resolve(frame: pd.DataFrame, names: list[str]) -> tuple[list[str], list[str
 
 
 def apply_recipe(frame: pd.DataFrame, recipe: Recipe) -> tuple[pd.DataFrame, CleanReport]:
-    """Return (cleaned frame, report). The input frame is never modified."""
-    report = CleanReport(rows_in=len(frame))
-    out = frame.copy()
+    """Return (cleaned frame, report). The input frame is never modified.
 
-    if recipe.drop_repeated_headers and len(out):
-        header = [normalize_header(c) for c in out.columns]
-        base = [normalize_header(re.sub(r" \(\d+\)$", "", str(c))) for c in out.columns]
-        repeated = out.apply(lambda r: [normalize_header(v) for v in r] in (header, base), axis=1)
+    The column choice is applied first, so every later step only touches kept
+    columns (much faster on wide files); a row whose only data was in dropped
+    columns therefore counts as blank.
+    """
+    report = CleanReport(rows_in=len(frame))
+    if recipe.columns is not None:
+        found, report.missing_columns = _resolve(frame, recipe.columns)
+        out = frame[found].copy()
+    else:
+        out = frame.copy()
+
+    if recipe.drop_repeated_headers and len(out) and len(out.columns):
+        repeated = pd.Series(True, index=out.index)
+        for c in out.columns:
+            values = _norm_series(out[c])
+            name, base = normalize_header(c), normalize_header(re.sub(r" \(\d+\)$", "", str(c)))
+            repeated &= values.eq(name) | values.eq(base)
         report.repeated_headers_removed = int(repeated.sum())
         out = out[~repeated]
 
     if recipe.trim_spaces:
-        def trim(value):
-            if isinstance(value, str):
-                cleaned = re.sub(r"[ \t ]+", " ", value).strip()
-                if cleaned != value:
-                    report.cells_trimmed += 1
-                return cleaned
-            return value
-        out = out.apply(lambda col: col.map(trim))
+        for c in out.columns:
+            out[c], changed = _trim_column(out[c])
+            report.cells_trimmed += changed
 
     if recipe.drop_blank_rows:
         mask = _blank_mask(out)
@@ -117,13 +224,9 @@ def apply_recipe(frame: pd.DataFrame, recipe: Recipe) -> tuple[pd.DataFrame, Cle
         out = out[~mask]
 
     if recipe.drop_blank_columns:
-        blank_cols = [c for c in out.columns if out[c].map(_blank).all()]
+        blank_cols = [c for c in out.columns if _blank_series(out[c]).all()]
         report.blank_columns_removed = [str(c) for c in blank_cols]
         out = out.drop(columns=blank_cols)
-
-    if recipe.columns is not None:
-        found, report.missing_columns = _resolve(out, recipe.columns)
-        out = out[found]
 
     for rule in recipe.replacements:
         cols, _ = _resolve(out, [rule.get("column", "")])
@@ -131,20 +234,21 @@ def apply_recipe(frame: pd.DataFrame, recipe: Recipe) -> tuple[pd.DataFrame, Cle
         if not cols or find == "":
             continue
         col, repl = cols[0], rule.get("replace", "")
+        mask = _str_mask(out[col])
+        texts = out.loc[mask, col].astype(str)
         if rule.get("whole_cell", True):
-            hit = out[col].map(lambda v: isinstance(v, str) and v.strip().casefold() == find.strip().casefold())
-            out[col] = out[col].where(~hit, repl)
+            hit = texts.str.strip().str.casefold().eq(find.strip().casefold())
+            out.loc[hit.index[hit], col] = repl
         else:
             pattern = re.compile(re.escape(find), re.IGNORECASE)
-            hit = out[col].map(lambda v: isinstance(v, str) and bool(pattern.search(v)))
-            out[col] = out[col].map(lambda v: pattern.sub(lambda _m: repl, v) if isinstance(v, str) else v)
+            hit = texts.str.contains(pattern, regex=True)
+            out.loc[hit.index[hit], col] = texts[hit].str.replace(pattern, lambda _m: repl, regex=True)
         report.cells_replaced += int(hit.sum())
 
-    if recipe.drop_duplicates and len(out):
-        subset, _ = _resolve(out, recipe.duplicate_columns) if recipe.duplicate_columns else (None, [])
-        key = out[subset or list(out.columns)].apply(
-            lambda col: col.map(lambda v: normalize_header(v) if isinstance(v, str) else ("" if pd.isna(v) else v)))
-        dup = key.astype(str).duplicated(keep="first")
+    if recipe.drop_duplicates and len(out) and len(out.columns):
+        subset = _resolve(out, recipe.duplicate_columns)[0] if recipe.duplicate_columns else []
+        key = pd.DataFrame({c: _norm_series(out[c]) for c in (subset or list(out.columns))})
+        dup = key.duplicated(keep="first")
         report.duplicates_removed = int(dup.sum())
         out = out[~dup]
 
@@ -154,6 +258,18 @@ def apply_recipe(frame: pd.DataFrame, recipe: Recipe) -> tuple[pd.DataFrame, Cle
     report.rows_out = len(out)
     out.attrs.update(frame.attrs)
     return out, report
+
+
+def column_profile(frame: pd.DataFrame) -> pd.DataFrame:
+    """One row per column: how full it is and an example value (for shortlisting)."""
+    rows = []
+    total = max(len(frame), 1)
+    for c in frame.columns:
+        col = frame[c]
+        filled = ~_blank_series(col)
+        sample = next((clean_text(v) for v in col[filled].head(1)), "")
+        rows.append({"Column": str(c), "Filled": round(100 * int(filled.sum()) / total), "Example": sample[:60]})
+    return pd.DataFrame(rows, columns=["Column", "Filled", "Example"])
 
 
 def unique_names(names: list[str]) -> list[str]:

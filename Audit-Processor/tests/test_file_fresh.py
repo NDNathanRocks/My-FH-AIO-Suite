@@ -168,3 +168,83 @@ def test_handoff_targets_cover_every_audit_source():
     from audit_suite.audits.registry import AUDITS
     targets = handoff.audit_targets()
     assert {a.source_key for a in AUDITS.values()} <= {t.slot for t in targets}
+
+
+# ---- large-file behaviour ----
+
+def _xlsx(rows, sheet="Data") -> bytes:
+    bio = io.BytesIO()
+    with pd.ExcelWriter(bio) as w:
+        pd.DataFrame(rows).to_excel(w, sheet_name=sheet, index=False, header=False)
+    return bio.getvalue()
+
+
+def test_read_head_only_reads_first_rows_and_estimates_total():
+    body = "".join(f"{i},x{i}\n" for i in range(5000))
+    csv_up = MemoryUpload("big.csv", ("A,B\n" + body).encode())
+    assert len(table.read_head(csv_up, None, rows=100)) == 100
+    assert table.estimate_rows(csv_up) == 5001
+    xl = MemoryUpload("big.xlsx", _xlsx([["A", "B"]] + [[i, f"x{i}"] for i in range(3000)]))
+    head = table.read_head(xl, None, rows=50)
+    assert len(head) == 50 and head[0] == ["A", "B"] and head[1] == [0, "x0"]
+    assert table.estimate_rows(xl) == 3001
+
+
+def test_excel_rows_drop_trailing_empty_cells():
+    xl = MemoryUpload("w.xlsx", _xlsx([["A", "B", None, None], [1, None, None, None]]))
+    assert table.read_sheet_raw(xl) == [["A", "B"], [1]]
+
+
+def test_full_read_matches_preview_header_logic():
+    xl = MemoryUpload("m.xlsx", _xlsx([["Title", None], [None, None], ["EE ID", "Hours"], ["1", 7.5], ["2", 8]]))
+    head = table.read_head(xl)
+    row, _ = table.guess_header_row(head)
+    frame = table.read_table(xl, None, row)
+    assert list(frame.columns) == ["EE ID", "Hours"] and len(frame) == 2
+
+
+def test_convert_excel_to_csv_formats_cells():
+    rows = [["Name", "When", "Qty", "Formula"], ["Ann", datetime(2026, 1, 2), 3.0, "@SUM(A1)"],
+            ["Bo", datetime(2026, 1, 2, 9, 30), 2.5, None]]
+    up = MemoryUpload("conv.xlsx", _xlsx(rows))
+    text = export.convert_to_csv(up).decode("utf-8-sig").splitlines()
+    assert text[0] == "Name,When,Qty,Formula"
+    assert text[1] == "Ann,2026-01-02,3,'@SUM(A1)"
+    assert text[2] == "Bo,2026-01-02 09:30:00,2.5,"
+
+
+def test_convert_picks_requested_sheet():
+    bio = io.BytesIO()
+    with pd.ExcelWriter(bio) as w:
+        pd.DataFrame([["a"]]).to_excel(w, sheet_name="One", index=False, header=False)
+        pd.DataFrame([["b"]]).to_excel(w, sheet_name="Two", index=False, header=False)
+    up = MemoryUpload("two.xlsx", bio.getvalue())
+    assert export.convert_to_csv(up, "Two").decode("utf-8-sig").strip() == "b"
+
+
+def test_column_profile_reports_fill_and_example():
+    frame = pd.DataFrame({"A": ["x", None, "", "y"], "B": [None, None, None, None]}, dtype=object)
+    prof = cleaning.column_profile(frame).set_index("Column")
+    assert prof.loc["A", "Filled"] == 50 and prof.loc["A", "Example"] == "x"
+    assert prof.loc["B", "Filled"] == 0
+
+
+def test_recipe_cleanup_only_touches_kept_columns_and_handles_mixed_types():
+    frame = pd.DataFrame({"Keep": [" a ", "a", None], "Drop": ["x", "y", "z"],
+                          "When": [datetime(2026, 1, 1), "2026-01-01", None]}, dtype=object)
+    out, rep = cleaning.apply_recipe(frame, cleaning.Recipe(columns=["Keep", "When"], drop_duplicates=True))
+    assert list(out.columns) == ["Keep", "When"]
+    assert rep.cells_trimmed == 1 and rep.blank_rows_removed == 1
+    assert len(out) == 2  # datetime vs text date are different values
+
+
+def test_large_preview_is_fast():
+    import time as _t
+    body = "".join(f"{i}," + ",".join(f"v{j}" for j in range(40)) + "\n" for i in range(60_000))
+    up = MemoryUpload("wide.csv", ("ID," + ",".join(f"C{j}" for j in range(40)) + "\n" + body).encode())
+    start = _t.perf_counter()
+    head = table.read_head(up)
+    frame = table.build_table(head, table.guess_header_row(head)[0])
+    cleaning.apply_recipe(frame, cleaning.Recipe())
+    assert _t.perf_counter() - start < 5  # whole-file reading would be far slower; preview stays interactive
+    assert len(frame) == table.HEAD_ROWS - 1
