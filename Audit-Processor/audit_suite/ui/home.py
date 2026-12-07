@@ -13,9 +13,9 @@ def page():
         st.page_link(st.session_state["_pages"]["fresh"], label="Open File Fresh →", icon="✨")
     left, right = st.columns(2, gap="medium")
     with left.container(border=True):
-        st.markdown("### Kronos audits")
+        st.markdown("### MySchedule Pro Audits")
         st.caption("GRTW, OT/LCT, TORs, casual LOA, negative accruals, NBA on-call, CTO/OTO/STO cascade, and PC Portfolio enrichment. Optional Outlook drafts.")
-        st.page_link(st.session_state["_pages"]["audits"], label="Open audits →", icon="📋")
+        st.page_link(st.session_state["_pages"]["audits"], label="Open MySchedule Pro Audits →", icon="📋")
     with right.container(border=True):
         st.markdown("### HR Data Toolbox")
         st.caption("Enrich a working Excel/CSV file from any number of lookup files, with exact, standardized, or soft matching per lookup.")

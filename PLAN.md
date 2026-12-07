@@ -19,6 +19,7 @@ Source of truth: `PROMPT.MD`. Status legend: [x] done · [~] partial · [ ] open
 - [x] Stage 2 – Outlook-Export: core module, manifest + reconciliation + retry, safe migration, tests.
 - [x] Stage 3 – RFP: regression tests for transformations, safe fixes only.
 - [x] Stage 4 – Macro-Vision + per-project READMEs + final validation sweep.
+- [x] Stage 6 – File Fresh for large files (preview-first, on-click full processing, Arrow-vectorised cleaning, Excel→CSV quick convert, column shortlist tools); Kronos audits renamed **MySchedule Pro Audits** with Downloads auto-find per export (`audit_suite/downloads.py`, tests `test_downloads.py`).
 - [x] Stage 5 – Audit-Processor: **File Fresh** page (core cleanup, recipes, batch/combine, audit + HR handoff). Tests: `test_file_fresh.py`, `test_file_fresh_ui.py`; browser-checked with Playwright (upload → pick header → clean → ZIP → HR handoff).
 
 ## Feature-parity checklist (HR Data Toolbox → Audit-Processor)
@@ -76,7 +77,7 @@ Differences: shared header styling, formula-like text kept as text, per-tool iso
 
 ## Known issues
 
-- `tests/test_parity_audits.py::test_findings_identical_to_legacy` fails on a clean checkout (before File Fresh); not investigated, unrelated to File Fresh.
+- `tests/test_parity_audits.py::test_findings_identical_to_legacy` fails on a clean checkout (before File Fresh): the Unprocessed TORs golden output contains an age-in-days value that depends on the date the golden file was recorded (e.g. 33 vs 67). Needs a fixed "today" in the test; not changed yet.
 
 ## Remaining limitations / target-machine validation
 

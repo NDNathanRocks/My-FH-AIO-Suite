@@ -3,8 +3,8 @@
 One local Streamlit app with four pages:
 
 - **Home** – pick a tool; clear all uploaded data.
-- **File Fresh** – the front door: upload one or many messy Excel/CSV files, confirm where the table starts (click the header row), choose/rename/reorder columns, quick-clean (blank rows/columns, extra spaces, repeated headers, duplicates, find & replace), then export XLSX/CSV (single, ZIP, or Quick Combine) or send the result straight to an audit or the HR Data Toolbox. Cleanup choices can be saved and reloaded as a recipe (`.json`).
-- **Kronos audits** – guided 3-step flow (select → upload & configure → review & run) for: 43/843 on GRTW, GRTW shift mismatch, OT work rule with 5.2 LCT, Unprocessed TORs, Casuals with LOA 1##.1, Negative accrual bank, NBA OC > 72 h, CTO/OTO/STO cascade to LOA, and PC Portfolio Enrichment Only. Optional Outlook drafts.
+- **File Fresh** – the front door, built for big exports (the steps use a preview of the first 1,000 rows; the full file is read and cleaned only when you download or hand it off): upload one or many messy Excel/CSV files, confirm where the table starts (click the header row), shortlist columns from wide files (search, Select all / Deselect all, add/remove search matches, drop empty columns, fill % and example per column), rename/reorder them, quick-clean (blank rows/columns, extra spaces, repeated headers, duplicates, find & replace), then export XLSX/CSV (single, ZIP, or Quick Combine) or send the result straight to an audit or the HR Data Toolbox. Cleanup choices can be saved and reloaded as a recipe (`.json`). **Quick convert** turns any Excel sheet into CSV as-is (no cleaning).
+- **MySchedule Pro Audits** – guided 3-step flow (select → upload & configure → review & run) for: 43/843 on GRTW, GRTW shift mismatch, OT work rule with 5.2 LCT, Unprocessed TORs, Casuals with LOA 1##.1, Negative accrual bank, NBA OC > 72 h, CTO/OTO/STO cascade to LOA, and PC Portfolio Enrichment Only. Optional Outlook drafts.
 - **HR Data Toolbox** – enrich a working Excel/CSV file from any number of lookup files (merged from the former `HR Data Toolbox Web v1.3` app, removed in favour of this page; same rules and output).
 
 ## Setup and run
@@ -15,6 +15,16 @@ streamlit run audit_app.py
 ```
 
 Windows: run `install.bat` once, then `run.bat`. Outlook drafts need Windows, classic Outlook and `pywin32`.
+
+## Auto-find exports in Downloads (MySchedule Pro Audits)
+
+Each export tile picks the newest file in your Downloads folder whose name starts with the export's saved name start (MySchedule names files `<Data view>_<yyyymmddHHMMSS>.csv`, e.g. `Time_Summary_by_Pay_Code_20261204114121.csv`). Defaults cover every MySchedule export; Power BI reports (Supervisor Portfolio, Employee Details) have none until you set one.
+
+- **From Downloads** lists recent matches, newest first; pick an older one and it stays picked. Uploading a file always wins.
+- **⚙ Auto-find** on each tile edits the name start, or *Use current file* learns it from the file in use.
+- Both Time Summary slots share a name start: the second slot takes the next-newest match and shows a warning so you can confirm which is which.
+- **📂 Auto-find exports in Downloads** (top of step 2): on/off, folder (blank = your Downloads, including a redirected/OneDrive one), and an age limit (default 7 days).
+- Settings: `%APPDATA%\AuditPrepper\settings.json` (Windows) or `~/.audit_prepper/settings.json`; only folder and name starts are stored. Unfinished downloads (`.crdownload`), Office lock files (`~$`) and empty files are ignored. Files are read into memory; nothing is written to Downloads.
 
 ## Inputs and outputs
 

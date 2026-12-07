@@ -19,7 +19,7 @@ def app():
     pages = {
         "home": st.Page(home.page, title="Home", icon="🏠", url_path="home", default=True),
         "fresh": st.Page(file_fresh_page.page, title="File Fresh", icon="✨", url_path="file-fresh"),
-        "audits": st.Page(audits_page.page, title="Kronos audits", icon="📋", url_path="audits"),
+        "audits": st.Page(audits_page.page, title="MySchedule Pro Audits", icon="📋", url_path="audits"),
         "hr": st.Page(hr_page.page, title="HR Data Toolbox", icon="🧰", url_path="hr-toolbox"),
     }
     st.session_state["_pages"] = pages

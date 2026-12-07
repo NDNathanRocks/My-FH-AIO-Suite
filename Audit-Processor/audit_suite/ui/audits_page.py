@@ -16,7 +16,7 @@ from ..common.text import available_date_columns, best_column_match, clean_text,
 from ..config import (DATE_COLUMN_ALIASES, EMPLOYEE_DETAILS_URL, EMPLOYEE_ID_ALIASES, NO_DATE_OPTION,
                       SCHEDULE_AUDIT_URL, SUPERVISOR_PORTFOLIO_URL)
 from ..outlook_drafts import create_leave_employee_draft, create_outlook_draft
-from .common import (apply_styles, cached_upload, clear_uploaded_data, counts_row, hero,
+from .common import (apply_styles, cached_upload, clear_uploaded_data, counts_row, finder_settings_panel, hero,
                      schedule_audit_table, supervisor_table, upload_widget)
 
 STATUS_ICON = {"success": "✅", "warning": "⚠️", "failed": "❌"}
@@ -90,7 +90,7 @@ def upload_tile(source_key, audit_keys):
         if url:
             st.markdown(f"[Open export ↗]({url})")
         st.markdown("**Used by:** " + " · ".join(AUDITS[key].name for key in audit_keys))
-        return upload_widget(f"Upload {name}", source_key, f"upload_{source_key}")
+        return upload_widget(f"Upload {name}", source_key, f"upload_{source_key}", auto_find=True)
 
 
 def portfolio_column_pickers(columns, default_id, key_prefix, id_label):
@@ -189,7 +189,8 @@ def _stage_two(selected, tool_selected):
     groups = source_groups_for(selected)
     options = {key: {} for key in selected}
     portfolio_choices = {}
-    st.markdown('<div class="section-head mint"><strong>STEP 2 · Upload and configure</strong><br><small>Upload files once and review audit options.</small></div>', unsafe_allow_html=True)
+    st.markdown('<div class="section-head mint"><strong>STEP 2 · Upload and configure</strong><br><small>Recent exports are picked from Downloads automatically; upload a file to use a different one.</small></div>', unsafe_allow_html=True)
+    finder_settings_panel()
     upload_cols = st.columns(2, gap="medium")
     group_items = list(groups.items())
     for i, (source_key, audit_keys) in enumerate(group_items):
@@ -198,7 +199,7 @@ def _stage_two(selected, tool_selected):
     if tool_selected:
         with upload_cols[len(group_items) % 2].container(border=True):
             st.markdown("#### Existing filtered audit")
-            upload_widget("Upload existing filtered audit", "portfolio_only_source", "upload_portfolio_only")
+            upload_widget("Upload existing filtered audit", "portfolio_only_source", "upload_portfolio_only", auto_find=True)
 
     st.markdown("#### PC Portfolio and audit options")
     option_cols = st.columns(2, gap="medium")
@@ -245,12 +246,12 @@ def _stage_two(selected, tool_selected):
             st.markdown("#### Audit - Schedule - by Employee")
             st.caption("All home locations · Current pay period")
             st.markdown(f"[Open export ↗]({SCHEDULE_AUDIT_URL})")
-            upload_widget("Upload Schedule Audit", "schedule_audit", "schedule_audit_upload")
+            upload_widget("Upload Schedule Audit", "schedule_audit", "schedule_audit_upload", auto_find=True)
         with portfolio_cols[1].container(border=True):
             st.markdown("#### Supervisor-Portfolio-Department Report")
             st.caption("Used to match the cleaned WFM department path")
             st.markdown(f"[Open report ↗]({SUPERVISOR_PORTFOLIO_URL})")
-            upload_widget("Upload Supervisor Portfolio report", "supervisor_portfolio", "supervisor_portfolio_upload")
+            upload_widget("Upload Supervisor Portfolio report", "supervisor_portfolio", "supervisor_portfolio_upload", auto_find=True)
 
     employee_details_enabled = False
     if "leave_cascade" in selected:
@@ -260,7 +261,7 @@ def _stage_two(selected, tool_selected):
                 st.markdown("#### Employee Details")
                 st.caption("Optional, default enabled · Matches EE ID to EmployeeNumber for employee email")
                 st.markdown(f"[Open report ↗]({EMPLOYEE_DETAILS_URL})")
-                upload_widget("Upload Employee Details", "employee_details", "employee_details_upload")
+                upload_widget("Upload Employee Details", "employee_details", "employee_details_upload", auto_find=True)
 
     missing = [k for k in groups if not cached_upload(k)]
     if tool_selected and not (cached_upload("portfolio_only_source") and tool_config.get("id")):
@@ -393,7 +394,7 @@ def _stage_three():
 def page():
     apply_styles()
     taglines = ["Upload once, audit systematically.", "Less sorting. More reviewing.", "One guided path from export to action."]
-    hero("⚡ Audit Prepper", random.choice(taglines))
+    hero("📋 MySchedule Pro Audits", random.choice(taglines))
     stage = st.session_state.get("workflow_stage", 1)
     progress_nav(stage)
     if stage == 1:
