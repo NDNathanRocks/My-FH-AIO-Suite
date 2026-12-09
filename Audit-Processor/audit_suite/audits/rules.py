@@ -11,8 +11,15 @@ import pandas as pd
 from ..common.text import clean_text, contains, employee_key, sort_if_present, time_to_minutes
 
 
+STAT_CODE_RE = r"(?<![\d.])8?43(?![\d])"
+OT_WORK_RULE_RE = r"(?i)(?<![a-z])OT(?![a-z])"  # OT as its own word ('OT 1.5', 'OT2'), not 'Rotating'/'Hotel'
+CASUAL_RE = r"(?i)(?<!non-)(?<!non )\bCasual\b"
+
+
 def audit_43_843(frame, **_):
-    grtw, code43 = contains(frame["Work Rule"], "GRTW"), contains(frame["Pay Code Name"], "43")
+    grtw = contains(frame["Work Rule"], "GRTW")
+    # Stat holiday codes 43 / 843 only; '143.1' (LOA) or '1043' used to match a plain "contains 43".
+    code43 = frame["Pay Code Name"].fillna("").astype(str).str.contains(STAT_CODE_RE, regex=True)
     ids = frame["EE ID"].map(employee_key)
     matched_ids = set(ids[grtw]) & set(ids[code43])
     evidence = ids.isin(matched_ids) & (grtw | code43)
@@ -37,7 +44,7 @@ def audit_grtw_mismatch(frame, **_):
 
 def audit_ot_swapped_lct(frame, **_):
     wr = frame["Work Rule"].fillna("").astype(str)
-    work_rule_match = wr.str.contains("OT", case=False, regex=False) | wr.str.contains("Day Off", case=False, regex=False)
+    work_rule_match = wr.str.contains(OT_WORK_RULE_RE, regex=True) | wr.str.contains("Day Off", case=False, regex=False)
     lct_match = contains(frame["Labour Category"], "5.2")
     result = frame.loc[work_rule_match & lct_match].copy()
     result.insert(0, "Audit Finding", "OT/Day Off Work Rule with Labour Category containing 5.2")
@@ -79,7 +86,7 @@ def audit_unprocessed_tors(frame, cutoff_date=None, today=None, **_):
 
 
 def audit_casuals_loa(frame, **_):
-    casual = frame["Worker Type"].fillna("").astype(str).str.contains(r"\bCasual\b", case=False, regex=True)
+    casual = frame["Worker Type"].fillna("").astype(str).str.contains(CASUAL_RE, regex=True)
     paycode = frame["Pay Code Name"].fillna("").astype(str).str.contains(r"(?<!\d)1\d{2}\.1(?!\d)", regex=True)
     result = frame.loc[casual & paycode].copy()
     result.insert(0, "Audit Finding", "Casual worker with LOA 1##.1 pay code")
@@ -93,6 +100,9 @@ def audit_negative_accrual(frame, **_):
     result = frame.loc[matched].copy()
     result.insert(0, "Audit Finding", "Non-Sick accrual code with negative available balance")
     result.insert(1, "Negative Balance (Minutes)", minutes.loc[matched].round().astype(int).values)
+    unreadable = int((minutes.isna() & frame["Available Balance"].map(clean_text).ne("")).sum())
+    if unreadable:
+        result.attrs["summary_messages"] = [f"{unreadable} row(s) had an unreadable Available Balance and were not evaluated."]
     if not result.empty:
         result["_sort"] = minutes.loc[matched].values
         result = result.sort_values(["_sort"] + [c for c in ("EE ID", "Accrual Code") if c in result], kind="stable").drop(columns="_sort")
@@ -113,8 +123,9 @@ def audit_nba_oc_72(frame, **_):
     work["_employee"] = work["EE ID"].map(employee_key)
     work["_minutes"] = work["Actual Total Hrs (Include Corrections)"].map(time_to_minutes)
     code = work["Pay Code Name"].fillna("").astype(str).str.strip().str.casefold()
-    work["_is_521"] = code.eq("521-nba oc less 72")
-    work["_is_522"] = code.eq("522-nba oc grtr 72")
+    # By code number, so '521 - NBA OC Less 72' or a renamed description still counts.
+    work["_is_521"] = code.str.match(r"521(?!\d)")
+    work["_is_522"] = code.str.match(r"522(?!\d)")
     target = work["_is_521"] | work["_is_522"]
     valid = work[target & work["_minutes"].notna()].copy()
     if valid.empty:

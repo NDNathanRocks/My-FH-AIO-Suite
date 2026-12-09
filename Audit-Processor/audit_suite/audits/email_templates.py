@@ -87,6 +87,33 @@ The first 72 eligible hours must be coded to <b>521-NBA OC Less 72</b>. Only hou
 Please review and correct the flagged entries, then reply with your findings.""",
 }
 
+# One or two lines per audit for the list at the top of the combined ("several audits") email,
+# so recipients see what each attachment needs. Taken from the full wording above.
+SUMMARIES = {
+    "43_843": "Employees on a GRTW plan coded to Statutory Holiday (43/843) pay codes. Please correct them: employees "
+              "who have not worked a normal (non-GRTW) shift before the stat are not eligible for SH pay.",
+    "grtw_mismatch": "GRTW shifts missing a valid GRTW Work Rule and/or GRTW Labour Category Transfer (LCT). "
+                     "Please add the correct GRTW Work Rule and LCT.",
+    "ot_swapped_lct": "Swapped shifts with an OT work rule or swapped LCT applied. Swapped shifts are not OT, so please "
+                      "remove or correct any OT work rule or swapped LCT that does not apply.",
+    "unprocessed_tors": "Time Off Requests still Submitted/Pending past the cutoff. Please approve/process them, or follow "
+                        "up with the employee if the request is no longer needed.",
+    "casuals_loa": "Casual employee leave coded to an LOA 1##.1 pay code. Please change it to the matching casual .2 pay code.",
+    "negative_accrual": "Employees with a negative accrual bank balance. Please confirm the pay codes used and correct the "
+                        "entries for the reporting period, including stat holiday coding.",
+    "nba_oc_72": "NBA on-call hours that may be on the wrong pay code: the first 72 hours go to 521-NBA OC Less 72, "
+                 "only hours over 72 go to 522-NBA OC Grtr 72.",
+}
+
+# Email for a pre-filtered file run through PC Portfolio Enrichment (no audit rules).
+# {summary} is the "what to action" text entered for that file.
+PORTFOLIO_ONLY_SUMMARY = "Please review the flagged entries in the attached {name} file and complete any required corrections."
+PORTFOLIO_ONLY_BODY = """Hello,
+
+{summary}
+
+Please reply with your findings once the review is complete."""
+
 # Added to the Negative Accrual email (before the closing line) when the attachment
 # contains numbered (non-cascading) accrual codes.
 NEGATIVE_ACCRUAL_NON_CASCADING = ("The audit also includes non-cascading pay codes that require review. "

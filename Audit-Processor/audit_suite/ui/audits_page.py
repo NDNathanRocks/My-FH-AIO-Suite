@@ -7,7 +7,7 @@ from datetime import date, datetime, timedelta
 import streamlit as st
 
 from ..audits import AUDITS
-from ..audits.registry import SOURCE_LABELS
+from ..audits.registry import SOURCE_LABELS, portfolio_only_audit
 from ..audits.runner import (all_results_zip, process_audit, process_leave_cascade, process_portfolio_only,
                              read_employee_details, report_filename, run_report_csv, run_tool)
 from ..common.excel import XLSX_MIME, visible_columns
@@ -17,6 +17,7 @@ from ..config import (DATE_COLUMN_ALIASES, EMPLOYEE_DETAILS_URL, EMPLOYEE_ID_ALI
                       SCHEDULE_AUDIT_URL, SUPERVISOR_PORTFOLIO_URL)
 from ..outlook_drafts import (RECIPIENT_MODES, audit_email, combined_email, create_combined_draft,
                               create_leave_employee_draft, create_outlook_draft, leave_employee_email)
+from ..common.files import InputFileError, validate_upload
 from .common import (apply_styles, cached_upload, clear_uploaded_data, counts_row, finder_settings_panel, hero,
                      schedule_audit_table, supervisor_table, upload_widget)
 
@@ -76,7 +77,8 @@ def audit_selector():
     st.markdown("#### Optional tool")
     with st.container(border=True):
         st.checkbox("PC Portfolio Enrichment Only", key="select_portfolio_only")
-        st.caption("Add portfolio details to an already-filtered table without applying audit rules.")
+        st.caption("Add portfolio details to one or more already-filtered tables (no audit rules), "
+                   "then email them alone or in the combined email.")
     return selected_audit_keys(), bool(st.session_state.get("select_portfolio_only", False))
 
 
@@ -301,6 +303,96 @@ def _leave_email_tools(audit, result):
             st.error(str(exc))
 
 
+# ---- PC Portfolio Enrichment Only: several pre-filtered files in one run ----
+
+PORTFOLIO_FILES = "portfolio_only_files"  # upload_cache entry: {file id: MemoryUpload}
+
+
+def _file_id(upload) -> str:
+    import hashlib
+    return hashlib.sha1(upload.name.encode() + b"\0" + upload.data).hexdigest()[:10]
+
+
+def _portfolio_files() -> dict:
+    """Loaded filtered files (in-memory only). A File Fresh hand-off ('portfolio_only_source') is added too."""
+    cache = st.session_state.setdefault("upload_cache", {})
+    files = cache.setdefault(PORTFOLIO_FILES, {})
+    handed = cache.pop("portfolio_only_source", None)
+    if handed is not None:
+        files.setdefault(_file_id(handed), handed)
+    return files
+
+
+def _portfolio_file_uploader():
+    files = _portfolio_files()
+    picked = st.file_uploader("Upload existing filtered audit files", type=["csv", "xlsx", "xlsm", "xls"],
+                              accept_multiple_files=True, key="upload_portfolio_only_multi", label_visibility="collapsed")
+    removed = st.session_state.setdefault("po_removed", set())  # removed here but still in the upload box
+    in_box = set()
+    for upload in picked or []:
+        try:
+            memory = validate_upload(upload.name, upload.getvalue())
+        except InputFileError as exc:
+            st.error(f"{upload.name}: {exc}")
+            continue
+        file_id = _file_id(memory)
+        in_box.add(file_id)
+        if file_id not in removed:
+            files.setdefault(file_id, memory)
+    removed &= in_box
+    if not files:
+        return
+    for file_id, upload in list(files.items()):
+        left, right = st.columns([5, 1], vertical_alignment="center")
+        left.success(f"Ready · {upload.name}")
+        if right.button("Remove", key=f"po_remove_{file_id}", width="stretch"):
+            files.pop(file_id, None)
+            removed.add(file_id)
+            st.rerun()
+
+
+def default_output_name(file_name: str) -> str:
+    """'[SUS] Audit - Late Swaps 2026-12-01.xlsx' -> 'Late Swaps'."""
+    import re
+    stem = file_name.rsplit(".", 1)[0]
+    stem = re.sub(r"^\s*\[SUS\]\s*", "", stem)
+    stem = re.sub(r"^\s*Audit\s*-\s*", "", stem, flags=re.I)
+    stem = re.sub(r"[\s_-]*\d{4}-\d{2}-\d{2}([ _]?\d{4,6})?$", "", stem)
+    return " ".join(stem.replace("_", " ").split()) or "Portfolio Enriched Audit"
+
+
+def _portfolio_file_settings() -> list[dict]:
+    """Per file: output/email name, match columns, email subject and the 'what to action' line."""
+    files = _portfolio_files()
+    if not files:
+        st.info("Upload the filtered file(s) to choose their settings.")
+        return []
+    specs = []
+    for n, (file_id, upload) in enumerate(files.items(), 1):
+        with st.expander(f"{n}. {upload.name}", expanded=len(files) <= 2):
+            spec = {"file_id": file_id}
+            spec["name"] = st.text_input("Audit name (Excel file and email)", value=default_output_name(upload.name),
+                                         key=f"po_{file_id}_name")
+            try:
+                preview = read_existing_table(upload)
+                id_col, date_col, fallback, detected = portfolio_column_pickers(
+                    list(preview.columns), None, f"po_{file_id}_", "Employee identifier column for Schedule Audit matching")
+                spec.update({"id": id_col, "date": date_col, "fallback": fallback})
+                if detected is None and not id_col:
+                    st.warning("No standard employee ID column was detected. Select the correct column before continuing.")
+                st.caption(f"{len(preview):,} row(s) detected")
+            except Exception as exc:
+                st.error(f"Could not read the table: {exc}")
+            spec["subject"] = st.text_input("Email subject", value=f"Action Required - {spec['name']}",
+                                            key=f"po_{file_id}_subject_{spec['name']}")
+            spec["summary"] = st.text_area(
+                "What should recipients action? (1-2 lines, shown in the email)", key=f"po_{file_id}_summary", height=68,
+                placeholder="e.g. Shifts with a late swap. Please review and correct the swap coding.",
+                help="Leave blank for: 'Please review the flagged entries … and complete any required corrections.'")
+            specs.append(spec)
+    return specs
+
+
 def _stage_one():
     st.markdown('<div class="section-head blue"><strong>STEP 1 · Select audits</strong><br><small>Choose only the audits or optional tool needed for this run.</small></div>', unsafe_allow_html=True)
     selected, tool_selected = audit_selector()
@@ -328,9 +420,10 @@ def _stage_two(selected, tool_selected):
         with upload_cols[i % 2]:
             upload_tile(source_key, audit_keys)
     if tool_selected:
-        with upload_cols[len(group_items) % 2].container(border=True):
-            st.markdown("#### Existing filtered audit")
-            upload_widget("Upload existing filtered audit", "portfolio_only_source", "upload_portfolio_only", auto_find=True)
+        with upload_cols[len(group_items) % 2].container(border=True, key="portfolio_only_uploads"):
+            st.markdown("#### Existing filtered audit files")
+            st.caption("Upload one or more already-filtered tables (CSV or Excel). They are processed together in one run.")
+            _portfolio_file_uploader()
 
     st.markdown("#### PC Portfolio and audit options")
     option_cols = st.columns(2, gap="medium")
@@ -353,23 +446,13 @@ def _stage_two(selected, tool_selected):
             with st.expander("Steps"):
                 for n, step in enumerate(audit.steps, 1):
                     st.write(f"{n}. {step}")
-    tool_config = {}
+    tool_files = []
     if tool_selected:
-        generic = cached_upload("portfolio_only_source")
         with option_cols[len(selected) % 2].container(border=True):
             st.markdown("#### PC Portfolio Enrichment Only")
-            tool_config["name"] = st.text_input("Output audit name", value="Portfolio Enriched Audit", key="portfolio_only_name")
-            if generic:
-                try:
-                    preview = read_existing_table(generic)
-                    id_col, date_col, fallback, detected = portfolio_column_pickers(list(preview.columns), None, "portfolio_only_",
-                                                                                    "Employee identifier column for Schedule Audit matching")
-                    tool_config.update({"id": id_col, "date": date_col, "fallback": fallback})
-                    if detected is None and not id_col:
-                        st.warning("No standard employee ID column was detected. Select the correct column before continuing.")
-                    st.caption(f"{len(preview):,} row(s) detected · Parsed table is cached after the first read")
-                except Exception as exc:
-                    st.error(f"Could not read the table: {exc}")
+            st.caption("Pre-filtered files: no audit rules or email filters. Standard recipient rules still apply "
+                       "(Sustainment Team, blank coordinator and no-portfolio rows are not emailed).")
+            tool_files = _portfolio_file_settings()
 
     needs_portfolio = tool_selected or any(portfolio_choices.values())
     if needs_portfolio:
@@ -396,8 +479,8 @@ def _stage_two(selected, tool_selected):
                 upload_widget("Upload Employee Details", "employee_details", "employee_details_upload", auto_find=True)
 
     missing = [k for k in groups if not cached_upload(k)]
-    if tool_selected and not (cached_upload("portfolio_only_source") and tool_config.get("id")):
-        missing.append("existing filtered audit + identifier column")
+    if tool_selected and (not tool_files or not all(f.get("id") for f in tool_files)):
+        missing.append("existing filtered audit file(s) + identifier column")
     if needs_portfolio and not (cached_upload("schedule_audit") and cached_upload("supervisor_portfolio")):
         missing.append("Schedule Audit and Supervisor-Portfolio report")
     if employee_details_enabled and not cached_upload("employee_details"):
@@ -406,13 +489,12 @@ def _stage_two(selected, tool_selected):
     if back.button("← Back", width="stretch"):
         st.session_state["workflow_stage"] = 1
         st.rerun()
-    text = f"{len(selected) + int(tool_selected)} item(s) ready for review" if not missing else "Still needed: " + "; ".join(missing)
+    text = f"{len(selected) + len(tool_files)} item(s) ready for review" if not missing else "Still needed: " + "; ".join(missing)
     summary.markdown(f'<div class="summary-bar">{text}</div>', unsafe_allow_html=True)
     if next_col.button("Review & run →", type="primary", disabled=bool(missing), width="stretch"):
         st.session_state["run_config"] = {
             "selected": selected, "tool": tool_selected, "portfolio_choices": portfolio_choices, "options": options,
-            "tool_name": tool_config.get("name", "Portfolio Enriched Audit"), "tool_id": tool_config.get("id"),
-            "tool_date": tool_config.get("date"), "tool_employee_fallback": tool_config.get("fallback", True),
+            "tool_files": tool_files,
             "employee_details_enabled": employee_details_enabled,
         }
         st.session_state["workflow_stage"] = 3
@@ -443,7 +525,7 @@ def _run_queue(config):
             status.write(f"⚠ Employee Details could not be read: {exc}")
     st.session_state["employee_details_data"] = employee_details
 
-    runs, total = [], len(selected) + int(tool_selected)
+    runs, total = [], max(1, len(selected) + (len(config.get("tool_files", [])) if tool_selected else 0))
 
     def portfolio_args(key):
         if not portfolio_choices.get(key):
@@ -476,21 +558,28 @@ def _run_queue(config):
         st.session_state["audit_results"] = list(runs)  # finished audits survive an interrupted run
         status.write(f"{STATUS_ICON[run.status]} {audit.name}: " + (run.error or f"{run.findings:,} finding(s) from {run.rows_read:,} row(s)"))
         progress.progress(done / total)
-    if tool_selected:
-        name = config.get("tool_name") or "Portfolio Enriched Audit"
+    files = _portfolio_files()
+    for done, spec in enumerate(config.get("tool_files", []) if tool_selected else [], len(selected) + 1):
+        upload = files.get(spec["file_id"])
+        name = spec.get("name") or "Portfolio Enriched Audit"
+        status.write(f"Adding portfolio details to {name}…")
 
-        def tool_job():
+        def tool_job(spec=spec, upload=upload, name=name):
             if portfolio_error:
                 raise ValueError(portfolio_error)
-            return process_portfolio_only(cached_upload("portfolio_only_source"), schedule_audit, supervisor, config["tool_id"],
-                                          config.get("tool_date"), config.get("tool_employee_fallback", True), name)
+            if upload is None:
+                raise ValueError("The filtered file is no longer loaded. Return to Step 2.")
+            return process_portfolio_only(upload, schedule_audit, supervisor, spec["id"], spec.get("date"),
+                                          spec.get("fallback", True), name)
 
-        run = run_tool("portfolio_only", name, tool_job)
-        generic = cached_upload("portfolio_only_source")
-        run.source_files = [generic.name] if generic else []
+        audit = portfolio_only_audit(f"portfolio_only_{spec['file_id']}", name, upload.name if upload else "",
+                                     spec["id"], spec.get("subject", ""), spec.get("summary", ""))
+        run = run_tool(audit.key, audit.name, tool_job, audit)
+        run.source_files = [upload.name] if upload else []
         runs.append(run)
+        st.session_state["audit_results"] = list(runs)
         status.write(f"{STATUS_ICON[run.status]} {name}: " + (run.error or f"{run.findings:,} row(s)"))
-        progress.progress(1.0)
+        progress.progress(min(1.0, done / total))
     failed = sum(r.status == "failed" for r in runs)
     status.update(label="Queue complete" if not failed else f"Queue finished · {failed} failed",
                   state="complete" if not failed else "error", expanded=bool(failed))
@@ -512,7 +601,8 @@ def _stage_three():
         if selected:
             st.write("**Audits:** " + " · ".join(AUDITS[k].name for k in selected))
         if tool_selected:
-            st.write("**Optional tool:** PC Portfolio Enrichment Only")
+            names = [f.get("name") or "Portfolio Enriched Audit" for f in config.get("tool_files", [])]
+            st.write(f"**PC Portfolio Enrichment Only ({len(names)} file(s)):** " + " · ".join(names))
     running = st.session_state.get("audit_running", False)
     back, run_col = st.columns([1, 2])
     if back.button("← Edit uploads", width="stretch", disabled=running):

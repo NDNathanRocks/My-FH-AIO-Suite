@@ -188,7 +188,10 @@ def audit_email(audit, frame, mode: str = "pc", today=None):
     removed first, so they are neither attached nor counted, and do not add recipients.
     """
     from .email_filters import email_rows
-    rows, notes = email_rows(audit.key, frame, today)
+    if getattr(audit, "email_filters", True):
+        rows, notes = email_rows(audit.key, frame, today)
+    else:  # pre-filtered file (PC Portfolio Enrichment): emailed as-is
+        rows, notes = frame, []
     to_values, cc_values, attachment_frame = email_details(rows, mode)
     attachment_frame.attrs.update(frame.attrs)
     return to_values, cc_values, attachment_frame, notes
@@ -214,21 +217,29 @@ def combined_email(items, mode: str = "pc", today=None) -> dict:
     Audits with no emailable rows are left out (and listed in parts with 0 rows).
     """
     from .audits.email_templates import to_html
-    to_all, cc_all, attachments, parts, sections = [], [], [], [], []
+    to_all, cc_all, attachments, parts, sections, sent = [], [], [], [], [], []
     for audit, frame in items:
         to_values, cc_values, rows, notes = audit_email(audit, frame, mode, today)
         parts.append((audit, len(rows), notes))
         if rows.empty or not to_values:
             continue
+        sent.append((audit, len(rows)))
         to_all += to_values
         cc_all += cc_values
-        attachments.append((f"Audit - {safe_filename(audit.name)} {date.today():{DATE_FMT}}.xlsx",
-                            audit_workbook_bytes(rows, audit.name, audit.source_name)))
+        name, n = f"Audit - {safe_filename(audit.name)} {date.today():{DATE_FMT}}", 2
+        while any(a.casefold() == f"{name}.xlsx".casefold() for a, _b in attachments):  # same-named files
+            name, n = f"Audit - {safe_filename(audit.name)} ({n}) {date.today():{DATE_FMT}}", n + 1
+        attachments.append((f"{name}.xlsx", audit_workbook_bytes(rows, audit.name, audit.source_name)))
         body = email_body_for(audit, rows, frame)
         body = re.sub(r"^\s*<p>\s*Hello,?\s*</p>", "", body, flags=re.I)  # one greeting for the whole email
         sections.append(f"<p><strong><u>{html.escape(audit.name)}</u></strong> ({len(rows):,} row{'s' if len(rows) != 1 else ''})</p>{body}")
-    included = [a for a, n, _ in parts if n]
-    listing = "".join(f"<li>{html.escape(a.name)}</li>" for a in included)
+    from .audits.registry import email_summary
+    # Each included audit with a one-line "what to action" summary, so recipients know what each file needs.
+    listing = "".join(
+        f"<li><strong>{html.escape(a.name)}</strong> ({n:,} row{'s' if n != 1 else ''})"
+        + (f": {html.escape(email_summary(a))}" if email_summary(a) else "") + "</li>"
+        for a, n in sent)
+    included = [a for a, _n in sent]
     intro = to_html("Hello,") + f"<p>Please find attached the following audit{'s' if len(included) != 1 else ''} for your review:</p><ul>{listing}</ul>"
     subject = (included[0].email_subject if len(included) == 1 and included[0].email_subject
                else f"Action Required - MySchedule Audits ({len(included)}) {date.today():%d %b %Y}")

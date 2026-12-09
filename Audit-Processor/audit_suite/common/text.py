@@ -43,13 +43,35 @@ def employee_key(value) -> str:
 
 
 def time_to_minutes(value):
-    """Parse ``H:MM`` / ``-H:MM`` / ``H:MM:SS`` (Kronos style, '=' tolerated) to minutes."""
-    text = clean_text(value).replace("=", "").replace(" ", "")
-    match = re.fullmatch(r"(-?)(\d+):(\d{2})(?::(\d{2}))?", text)
-    if not match:
+    """Hours value to minutes, or None when unreadable.
+
+    Accepts Kronos ``H:MM`` / ``-H:MM`` / ``H:MM:SS`` ('=' and spaces tolerated), decimal hours
+    (``7.5``, ``-3``; Excel number cells), thousands separators (``1,234:00``), accounting
+    negatives (``(1:30)``) and Excel time/duration cells.
+    """
+    import datetime as _dt
+    import numbers
+    if isinstance(value, bool) or value is None:
         return None
-    sign = -1 if match.group(1) == "-" else 1
-    return sign * (int(match.group(2)) * 60 + int(match.group(3)) + (int(match.group(4) or 0) / 60))
+    if isinstance(value, numbers.Real):
+        return None if pd.isna(value) else float(value) * 60
+    if isinstance(value, (pd.Timedelta, _dt.timedelta)):
+        return pd.Timedelta(value).total_seconds() / 60
+    if isinstance(value, _dt.time):
+        return value.hour * 60 + value.minute + value.second / 60
+    text = clean_text(value).replace("=", "").replace(" ", "").replace(",", "")
+    negative = text.startswith("(") and text.endswith(")")
+    if negative:
+        text = text[1:-1]
+    match = re.fullmatch(r"(-?)(\d+):(\d{2})(?::(\d{2}))?", text)
+    if match:
+        minutes = int(match.group(2)) * 60 + int(match.group(3)) + (int(match.group(4) or 0) / 60)
+        sign = -1 if match.group(1) == "-" else 1
+    elif re.fullmatch(r"-?(\d+(\.\d*)?|\.\d+)", text):
+        minutes, sign = abs(float(text)) * 60, (-1 if text.startswith("-") else 1)
+    else:
+        return None
+    return -minutes if negative else sign * minutes
 
 
 def minutes_to_hhmm(minutes) -> str:

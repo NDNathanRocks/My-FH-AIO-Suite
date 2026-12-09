@@ -19,6 +19,11 @@ RESULT_COLUMNS = ["Audit Finding", "EE ID", "Last Name", "First Name", "Start Da
                   "Employee LOA Total", "Scheduled LOA Hours Removed", "Leave Type", "_estimated_minutes"]
 _LEAVE_RE = re.compile(r"\b(STO|CTO|OTO)\s+Leave\b", re.I)
 _LEAVE_FILTER_RE = re.compile(r"\b(?:STO|CTO|OTO)\s+Leave\b", re.I)
+# 'LOA' as a word ('101.1-LOA Sick'), so pay codes such as 'Float' are not counted as LOA.
+_LOA_RE = re.compile(r"(?<![a-z])LOA(?![a-z])", re.I)
+# NCO codes matched by number ('96.1-NCO CTO', '96.1 - NCO CTO'), not exact text.
+_CODE_NUMBER_RE = {leave_type: re.compile(r"^\s*" + re.escape(code.split("-")[0]) + r"(?![\d])")
+                   for leave_type, code in CODE_MAP.items()}
 
 
 def _first_nonblank_by_ee(ts: pd.DataFrame, column: str) -> dict:
@@ -42,7 +47,7 @@ def audit_leave_cascade(schedule: pd.DataFrame, time_summary: pd.DataFrame) -> p
     time_summary["_pc"] = time_summary["Pay Code Name"].map(clean_text)
     leaves = schedule[schedule["_pc"].str.contains(_LEAVE_FILTER_RE, na=False)].copy()
     leaves["Leave Type"] = leaves["_pc"].str.extract(_LEAVE_RE, expand=False).str.upper()
-    ts_is_loa = time_summary["_pc"].str.contains("LOA", case=False, na=False)
+    ts_is_loa = time_summary["_pc"].str.contains(_LOA_RE, na=False)
     loa_employees = set(time_summary.loc[ts_is_loa, "_ee"])
     leaves = leaves[leaves["_ee"].isin(loa_employees)].sort_values(["_ee", "_date"], kind="stable")
     # A blank/unreadable Duration used to crash the whole audit (NaN); count it as 0:00 and say so.
@@ -53,11 +58,10 @@ def audit_leave_cascade(schedule: pd.DataFrame, time_summary: pd.DataFrame) -> p
     # every employee, which took minutes on a full all-locations export). Same sums.
     ts_minutes = pd.to_numeric(time_summary["_minutes"], errors="coerce").fillna(0.0)
     sched_minutes = pd.to_numeric(schedule["_minutes"], errors="coerce").fillna(0.0)
-    pc_fold = time_summary["_pc"].str.casefold()
-    code_totals = {leave_type: ts_minutes[pc_fold.eq(code.casefold())].groupby(time_summary["_ee"]).sum().to_dict()
-                   for leave_type, code in CODE_MAP.items()}
+    code_totals = {leave_type: ts_minutes[time_summary["_pc"].str.contains(pattern, na=False)].groupby(time_summary["_ee"]).sum().to_dict()
+                   for leave_type, pattern in _CODE_NUMBER_RE.items()}
     loa_totals = ts_minutes[ts_is_loa].groupby(time_summary.loc[ts_is_loa, "_ee"]).sum().to_dict()
-    sched_is_loa = schedule["_pc"].str.contains("LOA", case=False, na=False)
+    sched_is_loa = schedule["_pc"].str.contains(_LOA_RE, na=False)
     sched_loa_totals = sched_minutes[sched_is_loa].groupby(schedule.loc[sched_is_loa, "_ee"]).sum().to_dict()
     worker_types = _first_nonblank_by_ee(time_summary, "Worker Type")
     agreements = _first_nonblank_by_ee(time_summary, "Labour Agreement")
