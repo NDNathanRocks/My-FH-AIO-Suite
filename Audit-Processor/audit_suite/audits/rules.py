@@ -45,8 +45,8 @@ def audit_ot_swapped_lct(frame, **_):
 
 
 # TOR statuses still waiting on action, in English and French (as shown in the MySchedule export filter).
-# Owner's selection: En attente, Pending, Soumis, Submitted, Supprimé, Suspended (not Refusé/Refused/blank).
-TOR_OPEN_STATUSES = ("Submitted", "Pending", "Soumis", "En attente", "Suspended", "Supprimé")
+# Owner's selection: En attente, Pending, Soumis, Submitted, Suspended, Suspendu (not Refusé/Refused/Supprimé (deleted)/blank).
+TOR_OPEN_STATUSES = ("Submitted", "Pending", "Soumis", "En attente", "Suspended", "Suspendu")
 
 
 def _status_key(value) -> str:

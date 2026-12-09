@@ -15,7 +15,13 @@ import pandas as pd
 
 from .common.excel import audit_workbook_bytes
 from .common.text import clean_text, natural_duration, safe_filename, unique_casefold
-from .config import COORDINATOR_EMAILS, DATE_FMT, EMAIL_RE, HELP_EMAIL, TEMP_MAX_AGE_SECONDS, TEMP_SUBDIR
+from .config import (COORDINATOR_EMAILS, COORDINATOR_LEADERS, DATE_FMT, EMAIL_RE, HELP_EMAIL, LEADER_EMAILS,
+                     TEMP_MAX_AGE_SECONDS, TEMP_SUBDIR)
+
+# Who audit emails go to. "pc": Portfolio Email contacts (original behaviour).
+# "coordinators": the rows' Staffing coordinators (To) with their leaders copied (CC).
+RECIPIENT_MODES = {"pc": "Portfolio contacts (PCs)", "coordinators": "Coordinators and Leaders"}
+NO_PORTFOLIO = "No Matched Portfolio"
 
 
 def extract_emails(value) -> list[str]:
@@ -36,20 +42,65 @@ def coordinator_recipient(value):
     return COORDINATOR_EMAILS.get(key, name)
 
 
-def email_details(frame):
-    """Return (to, cc, attachment rows) following the standard recipient rules."""
+def _excluded_coordinator(frame) -> pd.Series:
+    """True for rows with a blank or Sustainment Team coordinator (never emailed)."""
+    clean = frame["Coordinator Name"].map(coordinator_name).str.casefold()
+    return frame["Coordinator Name"].map(clean_text).eq("") | clean.isin({"sustainment team", "vcy"})
+
+
+def _portfolio_found(frame) -> pd.Series:
+    if "Portfolio Description" not in frame:
+        return pd.Series(True, index=frame.index)
+    desc = frame["Portfolio Description"].map(clean_text)
+    return desc.ne("") & desc.str.casefold().ne(NO_PORTFOLIO.casefold())
+
+
+def coordinators_and_leaders(coordinator_values) -> tuple[list[str], list[str]]:
+    """(coordinator emails, leader emails) for these Coordinator Name values.
+
+    Leaders of the coordinators present are copied, plus every leader who has no coordinator
+    in COORDINATOR_LEADERS. Unknown coordinators are passed through by name (Outlook resolves them).
+    """
+    coordinators, leaders = [], []
+    for value in coordinator_values:
+        recipient = coordinator_recipient(value)
+        if not recipient:
+            continue
+        coordinators.append(recipient)
+        leader = COORDINATOR_LEADERS.get(coordinator_name(value).casefold())
+        if leader:
+            leaders.append(LEADER_EMAILS[leader])
+    mapped = set(COORDINATOR_LEADERS.values())
+    leaders += [email for key, email in LEADER_EMAILS.items() if key not in mapped]
+    return unique_casefold(coordinators), unique_casefold(leaders)
+
+
+def email_details(frame, mode: str = "pc"):
+    """Return (to, cc, attachment rows) following the standard recipient rules.
+
+    Rows with a blank/Sustainment Team coordinator are never included. In "coordinators"
+    mode rows with no matched portfolio are left out too, To = their coordinators and
+    CC = help line + leaders.
+    """
+    if mode == "coordinators":
+        if "Coordinator Name" not in frame:
+            raise ValueError("The audit result is missing Coordinator Name (add PC Portfolio details).")
+        mask = ~_excluded_coordinator(frame) & _portfolio_found(frame)
+        rows = frame.loc[mask]
+        to_values, leaders = coordinators_and_leaders(rows["Coordinator Name"])
+        return to_values, unique_casefold([HELP_EMAIL] + leaders), rows.copy().reset_index(drop=True)
     if "Portfolio Email" not in frame or "Coordinator Name" not in frame:
         raise ValueError("The audit result is missing Portfolio Email or Coordinator Name.")
-    all_emails, eligible_by_row = [], []
-    for value in frame["Portfolio Email"]:
-        parsed = [e for e in extract_emails(value) if e.casefold() != HELP_EMAIL.casefold()]
-        eligible_by_row.append(bool(parsed))
-        all_emails.extend(parsed)
-    to_values = unique_casefold(all_emails)
-    cc_values = unique_casefold([HELP_EMAIL] + [r for r in frame["Coordinator Name"].map(coordinator_recipient) if r])
+    eligible_by_row = [any(e.casefold() != HELP_EMAIL.casefold() for e in extract_emails(value))
+                       for value in frame["Portfolio Email"]]
     coordinator_clean = frame["Coordinator Name"].map(coordinator_name).str.casefold()
     coordinator_not_excluded = frame["Coordinator Name"].map(clean_text).ne("") & coordinator_clean.ne("sustainment team")
     mask = pd.Series(eligible_by_row, index=frame.index) & coordinator_not_excluded
+    # Only people whose rows are in the attachment are emailed (Sustainment/blank-coordinator rows'
+    # portfolio emails used to be added to To even though their rows were left out).
+    to_values = unique_casefold(e for value in frame.loc[mask, "Portfolio Email"] for e in extract_emails(value)
+                                if e.casefold() != HELP_EMAIL.casefold())
+    cc_values = unique_casefold([HELP_EMAIL] + [r for r in frame.loc[mask, "Coordinator Name"].map(coordinator_recipient) if r])
     return to_values, cc_values, frame.loc[mask].copy().reset_index(drop=True)
 
 
@@ -122,10 +173,11 @@ def _create_draft(subject, to, cc, body_html, attachment_name, attachment_bytes)
             pass
 
 
-def create_outlook_draft(audit, frame) -> int:
-    to_values, cc_values, attachment_frame = email_details(frame)
+def create_outlook_draft(audit, frame, mode: str = "pc") -> int:
+    to_values, cc_values, attachment_frame = email_details(frame, mode)
     if not to_values:
-        raise ValueError("No eligible Portfolio Email recipients were found.")
+        raise ValueError("No eligible coordinator recipients were found." if mode == "coordinators"
+                         else "No eligible Portfolio Email recipients were found.")
     if attachment_frame.empty:
         raise ValueError("No rows remain for the email attachment after exclusions.")
     name = f"Audit - {safe_filename(audit.name)} {date.today():{DATE_FMT}}.xlsx"
@@ -134,8 +186,11 @@ def create_outlook_draft(audit, frame) -> int:
     return len(attachment_frame)
 
 
-def leave_employee_email(selected_rows) -> tuple[str, str, list[str]]:
-    """Return (subject, html body, portfolio cc emails) for the employee leave draft."""
+def leave_employee_email(selected_rows, mode: str = "pc") -> tuple[str, str, list[str]]:
+    """Return (subject, html body, cc emails) for the employee leave draft.
+
+    CC: the rows' portfolio contacts ("pc") or their coordinators and leaders ("coordinators").
+    """
     leave_types = unique_casefold(selected_rows["Leave Type"])
     subject_type = leave_types[0] if len(leave_types) == 1 else "Leave"
     bullets = "".join(
@@ -147,14 +202,19 @@ def leave_employee_email(selected_rows) -> tuple[str, str, list[str]]:
             "<p>If you would prefer your leave not to cascade to LOA in the future, please ensure that you have enough corresponding leave hours banked before submitting the request.</p>"
             "<p>Please note that you cannot bank these hours in the same pay period in which you are using the leave, as the hours are not yet available at the time the leave is processed.</p>"
             "<p>If you have any questions, please feel free to reach out.</p>")
-    portfolio_emails = unique_casefold(
-        email for value in selected_rows.get("Portfolio Email", pd.Series(dtype=object)) for email in extract_emails(value)
-        if email.casefold() != HELP_EMAIL.casefold())
-    return f"Action Required - {subject_type} Leave Adjustment", body, portfolio_emails
+    if mode == "coordinators" and "Coordinator Name" in selected_rows:
+        rows = selected_rows.loc[~_excluded_coordinator(selected_rows) & _portfolio_found(selected_rows)]
+        coordinators, leaders = coordinators_and_leaders(rows["Coordinator Name"])
+        cc_emails = unique_casefold(coordinators + leaders)
+    else:
+        cc_emails = unique_casefold(
+            email for value in selected_rows.get("Portfolio Email", pd.Series(dtype=object)) for email in extract_emails(value)
+            if email.casefold() != HELP_EMAIL.casefold())
+    return f"Action Required - {subject_type} Leave Adjustment", body, cc_emails
 
 
-def create_leave_employee_draft(audit, selected_rows, employee_email) -> int:
-    subject, body, portfolio_emails = leave_employee_email(selected_rows)
+def create_leave_employee_draft(audit, selected_rows, employee_email, mode: str = "pc") -> int:
+    subject, body, portfolio_emails = leave_employee_email(selected_rows, mode)
     name = f"Audit - {safe_filename(audit.name)} selected rows {date.today():{DATE_FMT}}.xlsx"
     _create_draft(subject, clean_text(employee_email), "; ".join(unique_casefold([HELP_EMAIL] + portfolio_emails)), body,
                   name, audit_workbook_bytes(selected_rows, audit.name, audit.source_name))

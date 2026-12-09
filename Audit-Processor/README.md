@@ -30,14 +30,19 @@ Each export tile picks the newest file in your Downloads folder whose name start
 
 - Inputs: CSV, XLSX, XLSM, XLS exports (≤200 MB each). The header row is detected within the first 50 rows; column names match case- and whitespace-insensitively. See `AUDIT_SPEC_TEMPLATE.md` to request a new audit.
 - After a run: **Download all audits** gives one ZIP with every audit workbook plus the run report. The **run report CSV** opens in Excel with a summary (date, audits run, succeeded/warnings/failed, total findings) followed by one row per audit: source file, rows read, findings, employees flagged, findings by type, portfolio matched/unmatched, Excel file name, run time and numbered notes.
-- Unprocessed TORs flags requests created before the cutoff whose Status is **Submitted, Pending, Suspended, Supprimé, Soumis or En attente** (English and French; case and accents ignored). Refused/Refusé and blank are not flagged. The list is `TOR_OPEN_STATUSES` in `audit_suite/audits/rules.py`.
+- Unprocessed TORs flags requests created before the cutoff whose Status is **Submitted, Pending, Suspended, Suspendu, Soumis or En attente** (English and French; case and accents ignored). Refused/Refusé, Supprimé (deleted) and blank are not flagged. The list is `TOR_OPEN_STATUSES` in `audit_suite/audits/rules.py`.
 - CTO/OTO/STO cascade: the **Employee emails** section lists employees whose leave is estimated to have cascaded to LOA (searchable by EE ID or name), pre-selects those occurrences and fills the employee email from Employee Details.
 - Audit output: `[SUS] Audit - <audit name> YYYY-MM-DD.xlsx` with a single **Audit Results** sheet. Run notes (portfolio fallbacks, duplicate department paths, unmatched rows, skipped blank rows) are shown on screen and in the downloadable **run report CSV**, not in the workbook.
 - HR output: `HR_Enriched_YYYY-MM-DD_HHMM.xlsx` (`Enriched Data`, plus optional report sheets). Text starting with `=` is stored as text, never as a formula.
 
 ## Outlook drafts
 
-Available for every audit except the CTO/OTO/STO cascade (which has its own per-employee draft) once PC Portfolio details are added. Subject and wording live in `audit_suite/audits/email_templates.py` (plain text; blank line = new paragraph). The Unprocessed TORs email fills in the TOR count and the day count from the cutoff you choose. Standard rules: sent on behalf of `mySchedulehelpline@fraserhealth.ca`; To = unique Portfolio Emails (help-line address removed); CC = help-line + cleaned Coordinator Names; blank recipients and Sustainment Team excluded; the attachment is a filtered copy and the full workbook is unchanged.
+Available for every audit except the CTO/OTO/STO cascade (which has its own per-employee draft) once PC Portfolio details are added. Subject and wording live in `audit_suite/audits/email_templates.py` (plain text; blank line = new paragraph). The Unprocessed TORs email fills in the TOR count and the day count from the cutoff you choose. Standard rules: sent on behalf of `mySchedulehelpline@fraserhealth.ca`; rows with a blank coordinator, Sustainment Team or no Portfolio Email are left out of the attachment **and** their contacts are not emailed; the attachment is a filtered copy and the full workbook is unchanged.
+
+**Send audit emails to** (switch above the results, applies to every audit email, including the CTO/OTO/STO employee drafts' CC):
+- *Portfolio contacts (PCs)*: To = unique Portfolio Emails (help-line address removed); CC = help line + the rows' coordinators.
+- *Coordinators and Leaders*: rows with no matched portfolio are also left out. To = the rows' coordinators. CC = help line + each coordinator's leader + every leader not assigned coordinators (Bonnici, Goddard, Sachedina, Tambeau, Vogt).
+- Contacts and the coordinator → leader map are in `audit_suite/config.py` (`COORDINATOR_EMAILS`, `LEADER_EMAILS`, `COORDINATOR_LEADERS`); update them there when the org chart changes. Each email button shows the To/CC it will use.
 
 ## Reliability
 

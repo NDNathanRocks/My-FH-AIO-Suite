@@ -64,9 +64,9 @@ def test_email_recipient_rules():
         "Coordinator Name": ["VCY - Patrice Fugah", "VCY - Unknown Person", "VCY - Z", "Sustainment Team"],
     })
     to, cc, att = outlook_drafts.email_details(frame)
-    assert to == ["a@x.org", "b@x.org", "c@x.org"]
-    assert cc == ["mySchedulehelpline@fraserhealth.ca", "patrice.fugah2@fraserhealth.ca", "Unknown Person", "Sustainment Team"] or \
-        cc == ["mySchedulehelpline@fraserhealth.ca", "patrice.fugah2@fraserhealth.ca", "Unknown Person", "Z"]
+    # Only recipients whose rows are in the attachment (Sustainment / blank-email rows left out).
+    assert to == ["a@x.org", "b@x.org"]
+    assert cc == ["mySchedulehelpline@fraserhealth.ca", "patrice.fugah2@fraserhealth.ca", "Unknown Person"]
     assert len(att) == 2  # blank email row and Sustainment Team row excluded
 
 

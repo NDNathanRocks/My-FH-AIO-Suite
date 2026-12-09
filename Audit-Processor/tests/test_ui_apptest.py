@@ -84,7 +84,7 @@ def test_ot_audit_offers_outlook_draft_button():
     at.run()
     next(b for b in at.button if b.label == "Run selected items").click().run()
     assert not at.exception
-    assert any(b.label == "Create and open Outlook email draft" for b in at.button)
+    assert any(b.label.startswith("Create and open Outlook email draft") for b in at.button)
 
 
 def _leave_cascade_app(details=True):
@@ -147,3 +147,22 @@ def test_download_all_zip_and_detailed_report():
     leave = dict(zip(header, next(r for r in rows if r and r[0] == "1")))
     assert leave["Audit"].startswith("CTO, OTO") and leave["Result"] == "Completed with warnings"
     assert "Hours Mismatched" in leave["Findings by type"] and leave["Notes"].startswith("1) ")
+
+
+def test_recipient_switch_previews_coordinators_and_leaders():
+    at = _app()
+    at.session_state["workflow_stage"] = 3
+    at.session_state["chosen_audits"] = ["ot_swapped_lct"]
+    at.session_state["chosen_portfolio_only"] = False
+    at.session_state["upload_cache"] = {"schedule_shift_wr_cpp": _mem("s", fx.SCHEDULE_SHIFT_WR),
+                                        "schedule_audit": _mem("sa", fx.SCHEDULE_AUDIT), "supervisor_portfolio": _mem("sp", fx.SUPERVISOR)}
+    at.session_state["run_config"] = {"selected": ["ot_swapped_lct"], "tool": False, "portfolio_choices": {"ot_swapped_lct": True},
+                                      "options": {"ot_swapped_lct": {"portfolio_id_column": "Employee ID"}}, "employee_details_enabled": False}
+    at.run()
+    next(b for b in at.button if b.label == "Run selected items").click().run()
+    assert any(c.value.startswith("**To:**") and "no matched portfolio" not in c.value for c in at.caption)
+    at.radio(key="email_recipient_mode").set_value("coordinators").run()
+    assert not at.exception
+    assert any(b.label == "Create and open Outlook email draft (Coordinators and Leaders)" for b in at.button)
+    preview = next(c.value for c in at.caption if c.value.startswith("**To:**"))
+    assert "jessica.bonnici@fraserhealth.ca" in preview and "no matched portfolio" in preview

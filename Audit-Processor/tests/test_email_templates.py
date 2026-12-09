@@ -80,7 +80,8 @@ def test_ot_draft_excludes_blank_and_sustainment_rows():
     frame = pd.DataFrame({"Portfolio Email": ["a@x.org", "", "s@x.org"], "Coordinator Name": ["VCY - A B", "VCY - C D", "Sustainment Team"],
                           "Audit Finding": ["f", "f", "f"]})
     to, cc, att = outlook_drafts.email_details(frame)
-    assert to == ["a@x.org", "s@x.org"] and len(att) == 1
+    # Sustainment Team and blank rows are left out of To as well as the attachment (owner rule, Dec 2026).
+    assert to == ["a@x.org"] and len(att) == 1
 
 
 def test_tor_body_counts_and_days(outlook):

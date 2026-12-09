@@ -15,7 +15,8 @@ from ..common.files import detect_existing_table, read_raw
 from ..common.text import available_date_columns, best_column_match, clean_text, employee_key
 from ..config import (DATE_COLUMN_ALIASES, EMPLOYEE_DETAILS_URL, EMPLOYEE_ID_ALIASES, NO_DATE_OPTION,
                       SCHEDULE_AUDIT_URL, SUPERVISOR_PORTFOLIO_URL)
-from ..outlook_drafts import create_leave_employee_draft, create_outlook_draft
+from ..outlook_drafts import (RECIPIENT_MODES, create_leave_employee_draft, create_outlook_draft, email_details,
+                              leave_employee_email)
 from .common import (apply_styles, cached_upload, clear_uploaded_data, counts_row, finder_settings_panel, hero,
                      schedule_audit_table, supervisor_table, upload_widget)
 
@@ -128,6 +129,11 @@ def render_results(runs):
         disabled=not any(r.status != "failed" for r in runs))
     report_col.download_button("Download run report (CSV)", lambda: run_report_csv(runs, generated_at),
                                report_filename(generated_at), "text/csv", key="download_run_report", width="stretch")
+    st.radio("Send audit emails to", list(RECIPIENT_MODES), format_func=RECIPIENT_MODES.get, horizontal=True,
+             key="email_recipient_mode",
+             help="Portfolio contacts: To = Portfolio Emails. Coordinators and Leaders: To = the rows' coordinators, "
+                  "CC = help line + their leaders (and leaders without assigned coordinators). Sustainment Team, "
+                  "blank coordinator and no-matched-portfolio rows are never included.")
     for run in runs:
         with st.container(border=True, key=f"result_card_{run.key}"):
             try:
@@ -152,11 +158,13 @@ def _result_card(run):
     # Portfolio-wide draft (not for the leave cascade: it has no body text; it uses employee drafts instead).
     if (audit is not None and audit.email_subject and audit.key != "leave_cascade"
             and all(c in result.columns for c in ("Portfolio Email", "Coordinator Name"))):
-        if st.button("Create and open Outlook email draft", key=f"email_{run.key}", width="stretch"):
+        mode = _email_mode()
+        if st.button(f"Create and open Outlook email draft ({RECIPIENT_MODES[mode]})", key=f"email_{run.key}", width="stretch"):
             try:
-                st.success(f"Outlook draft created with {create_outlook_draft(audit, result):,} attachment row(s).")
+                st.success(f"Outlook draft created with {create_outlook_draft(audit, result, mode):,} attachment row(s).")
             except Exception as exc:
                 st.error(str(exc))
+        _recipient_preview(result, mode)
     if run.notes:
         with st.expander(f"Run notes ({len(run.notes)})", expanded=run.status == "warning"):
             for note in run.notes[:NOTES_SHOWN]:
@@ -169,6 +177,22 @@ def _result_card(run):
         st.dataframe(visible_columns(result), width="stretch", hide_index=True, height=330)
     else:
         st.success("No findings matched the audit rules.")
+
+
+def _email_mode() -> str:
+    mode = st.session_state.get("email_recipient_mode", "pc")
+    return mode if mode in RECIPIENT_MODES else "pc"
+
+
+def _recipient_preview(result, mode):
+    try:
+        to_values, cc_values, rows = email_details(result, mode)
+    except Exception as exc:
+        st.caption(f"Recipients: {exc}")
+        return
+    st.caption(f"**To:** {'; '.join(to_values) or '(none)'}  \n**CC:** {'; '.join(cc_values)}  \n"
+               f"Attachment rows: {len(rows):,} of {len(result):,} (Sustainment Team, blank coordinator"
+               f"{' and no matched portfolio' if mode == 'coordinators' else ''} rows left out)")
 
 
 def _leave_minutes(result):
@@ -214,10 +238,13 @@ def _leave_email_tools(audit, result):
         found = details[details["_key"] == ee]
         if not found.empty:
             employee_email = clean_text(found.iloc[0]["Email"])
-    st.caption(f"Employee email: {employee_email or 'Blank - complete manually in Outlook (add Employee Details in Step 2 to fill it)'}")
+    mode = _email_mode()
+    cc = leave_employee_email(result.loc[chosen], mode)[2] if chosen else []
+    st.caption(f"Employee email: {employee_email or 'Blank - complete manually in Outlook (add Employee Details in Step 2 to fill it)'}  \n"
+               f"CC ({RECIPIENT_MODES[mode]}): help line{'; ' + '; '.join(cc) if cc else ''}")
     if st.button("Create employee Outlook draft", disabled=not chosen, key="leave_email_create"):
         try:
-            st.success(f"Draft created with {create_leave_employee_draft(audit, result.loc[chosen], employee_email)} selected row(s).")
+            st.success(f"Draft created with {create_leave_employee_draft(audit, result.loc[chosen], employee_email, mode)} selected row(s).")
         except Exception as exc:
             st.error(str(exc))
 
@@ -270,7 +297,7 @@ def _stage_two(selected, tool_selected):
                     st.error(f"Could not inspect source columns: {exc}")
             if key == "unprocessed_tors":
                 options[key]["cutoff_date"] = st.date_input("Flag open TORs created before", date.today() - timedelta(days=3), key="tor_cutoff",
-                                                                 help="Open = Submitted, Pending, Suspended, Supprimé, Soumis or En attente.")
+                                                                 help="Open = Submitted, Pending, Suspended, Suspendu, Soumis or En attente.")
             with st.expander("Steps"):
                 for n, step in enumerate(audit.steps, 1):
                     st.write(f"{n}. {step}")

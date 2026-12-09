@@ -11,15 +11,45 @@ UPLOAD_TYPES = ("csv", "xlsx", "xlsm", "xls")
 EMAIL_RE = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.IGNORECASE)
 
 # Intentionally a soft map: if a coordinator is absent, Outlook receives the cleaned name.
+# Keys are the name after "Coordinator N - " in the Supervisor-Portfolio report, casefolded.
 COORDINATOR_EMAILS = {
-    "patrice fugah": "patrice.fugah2@fraserhealth.ca",
-    "rachelle tambeau": "rachelle.tambeau@fraserhealth.ca",
     "heather whitworth": "Heather.Whitworth@fraserhealth.ca",
-    "sandy ardawa": "sandy.ardawa@fraserhealth.ca",
-    "rashika nand": "Rashika.Nand@fraserhealth.ca",
+    "patrice fugah": "patrice.fugah2@fraserhealth.ca",
     "praveena gopal": "Praveena.Gopal@fraserhealth.ca",
-    "ekjot mahli": "ekjot.malhi@fraserhealth.ca",
+    "rachelle tambeau": "rachelle.tambeau@fraserhealth.ca",
+    "ekjot mahli": "ekjot.malhi@fraserhealth.ca",  # spelled "Mahli" in the report
     "ekjot malhi": "ekjot.malhi@fraserhealth.ca",
+    "rashika nand": "Rashika.Nand@fraserhealth.ca",
+    "jennifer hill": "jennifer.hill1@fraserhealth.ca",
+    "sandy ardawa": "sandy.ardawa@fraserhealth.ca",
+    "benjamin mash": "Benjamin.Mash@fraserhealth.ca",
+}
+
+# Staffing Services leaders (for "Coordinators and Leaders" emails).
+LEADER_EMAILS = {
+    "jessica bonnici": "jessica.bonnici@fraserhealth.ca",
+    "leisa goddard": "leisa.goddard@fraserhealth.ca",
+    "andrew mochrie": "Andrew.Mochrie@fraserhealth.ca",
+    "nikki piecha": "Nikki.Piecha@fraserhealth.ca",
+    "zai sachedina": "Zai.Sachedina@fraserhealth.ca",
+    "chris spurr": "chris.spurr@fraserhealth.ca",
+    "rachelle tambeau": "rachelle.tambeau@fraserhealth.ca",
+    "nathan tiessen": "Nathan.Tiessen@fraserhealth.ca",
+    "corina vogt": "Corina.Vogt@fraserhealth.ca",
+}
+
+# Coordinator -> leader (org chart, Dec 2026). A leader is copied only when one of their
+# coordinators has rows in the email; leaders not in this map are always copied.
+COORDINATOR_LEADERS = {
+    "heather whitworth": "nathan tiessen",
+    "patrice fugah": "nathan tiessen",
+    "praveena gopal": "nathan tiessen",
+    "rachelle tambeau": "chris spurr",  # Coordinator 4: unassigned, was Rachelle Tambeau
+    "ekjot mahli": "chris spurr",
+    "ekjot malhi": "chris spurr",
+    "sandy ardawa": "chris spurr",
+    "rashika nand": "andrew mochrie",  # until further notice
+    "jennifer hill": "nikki piecha",  # Coordinator 7 & 8, starting Dec 15
 }
 
 SCHEDULE_AUDIT_URL = "https://fraserhealthaut.prd.mykronos.com/ia#/dataView/1708"
