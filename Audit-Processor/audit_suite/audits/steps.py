@@ -5,8 +5,8 @@ _UPLOAD = "Upload it in Step 2, or let auto-find pick the newest export from Dow
 _PC = ("Keep 'Add PC Portfolio details' ticked and upload Audit - Schedule - by Employee and the "
        "Supervisor-Portfolio report (needed for emails).")
 _EMAIL = ("Review the results and download the Excel file. Then create the Outlook draft (PCs, or Coordinators "
-          "and Leaders) or add the audit to 'Email several audits together'. Emails never include In Charge / "
-          "Preceptorship rows or Sustainment Team / blank-coordinator / no-portfolio rows.")
+          "and Leaders) or add the audit to 'Email several audits together'. Emails never include "
+          "Sustainment Team / blank-coordinator / no-portfolio rows.")
 
 STEPS = {
     "43_843": (
@@ -32,13 +32,13 @@ STEPS = {
         "Choose the cutoff date (default: 3 days ago). Requests created before it are flagged.",
         "Open statuses kept (English and French): Submitted, Pending, Suspended, Soumis, En attente, Suspendu. "
         "Refused, Refusé, Supprimé (deleted) and blank are ignored.",
-        "Emails only: Pending / En attente TORs that start after today are left out of the email "
-        "(the Excel file still lists them).",
+        "Emails only: In Charge / Preceptorship rows and Pending / En attente TORs that start after today "
+        "are left out of the email (the Excel file still lists them).",
         _EMAIL),
     "casuals_loa": (
         "Export Time Summary by Pay Code (all home locations, current pay period).", _UPLOAD, _PC,
         "The app keeps Casual workers (not Non-Casual) coded to an LOA pay code 1##.1 (e.g. 101.1); "
-        "casuals should use the matching .2 code.",
+        "casuals should use the matching .2 code. 131.1-LOA Vac Grtr 20 is the one exception and is never flagged.",
         _EMAIL),
     "negative_accrual": (
         "Export Accrual Details - Negative Balance (all home locations, current pay period).", _UPLOAD, _PC,
@@ -58,6 +58,8 @@ STEPS = {
         "The app takes employees with CTO, OTO or STO Leave scheduled and at least one LOA timecard pay code.",
         "Leave hours are matched oldest-first to 96.1-NCO CTO, 96.2-NCO OTO or 98.1-NCO STO. Scheduled LOA hours "
         "are removed and the rest is estimated as cascaded to LOA, in date order.",
-        "On the result card use Employee emails: pick an employee, tick the occurrences and create their draft "
-        "(CC: PCs, or Coordinators and Leaders)."),
+        "Review the results and download the Excel file (it keeps every row, including Hours Match).",
+        "Emails send only Hours Mismatched rows: the PC / Coordinators and Leaders draft, 'Email several audits "
+        "together', and the per-employee drafts under Employee emails (pick an employee, tick the occurrences).",
+        "Emails never include Sustainment Team / blank-coordinator / no-portfolio rows."),
 }

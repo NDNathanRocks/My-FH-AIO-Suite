@@ -81,7 +81,7 @@ AUDITS: dict[str, AuditDefinition] = {a.key: a for a in (
     AuditDefinition(
         "leave_cascade", "CTO, OTO, and STO Leave Cascading to LOA", "schedule_by_paycode_cpp", "Schedule Summary - By Paycode", KRONOS + "4808", CPP,
         ("EE ID", "Last Name", "First Name", "Start Date", "Duration (Hrs)", "Pay Code Name"), ("EE ID", "Start Date", "Duration (Hrs)", "Pay Code Name"), "EE ID",
-        "Action Required - Leave Adjustment", "",
+        SUBJECTS["leave_cascade"], BODIES["leave_cascade"],
         STEPS["leave_cascade"],
         None, extra_sources=("time_summary_current_pay_period",)),
 )}

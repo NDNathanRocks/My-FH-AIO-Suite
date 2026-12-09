@@ -1,7 +1,8 @@
 """Rows held back from audit emails (the audit workbook itself is never filtered).
 
-- Any audit: rows whose Subtype Name is In Charge or Preceptorship are kept separate and never emailed.
-- Unprocessed TORs: Pending (En attente) TORs whose Start Date is after today are not emailed yet.
+- Unprocessed TORs: rows whose Subtype Name is In Charge or Preceptorship are kept separate and never emailed,
+  and Pending (En attente) TORs whose Start Date is after today are not emailed yet.
+- CTO/OTO/STO cascade: only 'Hours Mismatched' rows are emailed ('Hours Match' rows stay in the Excel file).
 """
 from __future__ import annotations
 
@@ -34,7 +35,7 @@ def email_rows(audit_key: str, frame: pd.DataFrame, today: Optional[date] = None
     keep = pd.Series(True, index=frame.index)
     notes: list[str] = []
 
-    subtype_col = find_column(frame, SUBTYPE_ALIASES)
+    subtype_col = find_column(frame, SUBTYPE_ALIASES) if audit_key == "unprocessed_tors" else None
     if subtype_col:
         excluded = [_norm(s) for s in EXCLUDED_SUBTYPES]
         held = frame[subtype_col].map(_norm).map(lambda v: any(x in v for x in excluded))
@@ -54,6 +55,11 @@ def email_rows(audit_key: str, frame: pd.DataFrame, today: Optional[date] = None
             if future.any():
                 notes.append(f"{int((future & keep).sum()):,} Pending TOR(s) starting after {today:%d %b %Y} not emailed.")
             keep &= ~future
+    if audit_key == "leave_cascade" and "Audit Finding" in frame:
+        matched = frame["Audit Finding"].map(_norm).eq(_norm("Hours Match"))
+        if matched.any():
+            notes.append(f"{int(matched.sum()):,} Hours Match row(s) not emailed (kept in the Excel file).")
+        keep &= ~matched
     rows = frame.loc[keep].copy()
     rows.attrs.update(frame.attrs)
     return rows, notes

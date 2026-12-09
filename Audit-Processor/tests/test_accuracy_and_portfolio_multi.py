@@ -166,3 +166,38 @@ def test_file_fresh_handoff_joins_the_file_list():
     assert not at.exception
     assert len(at.session_state["upload_cache"]["portfolio_only_files"]) == 1
     assert any(b.label == "Remove" for b in at.button)
+
+
+# ---- owner rules (Dec 2026) ----
+
+def test_casuals_skip_131_1_loa_vac_grtr_20_only():
+    frame = pd.DataFrame({"EE ID": list("1234"), "Worker Type": ["Casual"] * 4,
+                          "Pay Code Name": ["131.1-LOA Vac Grtr 20", "131.1 - loa vac grtr 20", "131.1-LOA Other", "101.1-LOA"]})
+    assert list(rules.audit_casuals_loa(frame)["EE ID"]) == ["3", "4"]
+
+
+def _cascade_rows():
+    return pd.DataFrame({"Audit Finding": ["Hours Match", "Hours Mismatched", "Hours Mismatched"], "EE ID": ["1", "2", "3"],
+                         "Subtype Name": ["In Charge"] * 3, "Portfolio Email": ["a@x.org", "b@x.org", "c@x.org"],
+                         "Coordinator Name": ["Coordinator 1 - Heather Whitworth"] * 3, "Portfolio Description": ["P"] * 3,
+                         "_estimated_minutes": [0, 60, 30]})
+
+
+@pytest.mark.parametrize("mode", ["pc", "coordinators"])
+def test_leave_cascade_emails_only_hours_mismatched(mode):
+    audit = AUDITS["leave_cascade"]
+    frame = _cascade_rows()
+    to, _cc, rows, notes = outlook_drafts.audit_email(audit, frame, mode)
+    assert list(rows["EE ID"]) == ["2", "3"] and len(frame) == 3  # In Charge not filtered outside TORs
+    assert notes == ["1 Hours Match row(s) not emailed (kept in the Excel file)."]
+    if mode == "pc":
+        assert "a@x.org" not in to
+    email = outlook_drafts.combined_email([(audit, frame), (AUDITS["ot_swapped_lct"], _frame("9", "Coordinator 6 - Rashika Nand"))], mode)
+    assert "CTO, OTO, and STO Leave Cascading to LOA</strong> (2 rows)" in email["body"]
+    assert len(email["attachments"]) == 2
+
+
+def test_leave_cascade_has_portfolio_email_wording():
+    audit = AUDITS["leave_cascade"]
+    assert audit.email_subject == "Action Required - CTO, OTO and STO Leave Cascading to LOA"
+    assert "cascaded to a Leave of Absence" in outlook_drafts.email_body_for(audit, _cascade_rows())

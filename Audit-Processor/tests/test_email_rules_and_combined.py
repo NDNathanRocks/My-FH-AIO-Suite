@@ -35,9 +35,9 @@ def test_future_pending_tors_and_subtypes_are_not_emailed():
     assert any("3 Pending TOR(s) starting after 09 Dec 2026" in n for n in notes)
 
 
-def test_subtypes_held_back_for_any_audit_but_tor_dates_only_for_tors():
-    rows, _ = email_rows("ot_swapped_lct", tors(), TODAY)
-    assert list(rows["EE ID"]) == ["1", "2", "3", "5", "6", "8"]
+def test_subtype_and_date_filters_apply_only_to_unprocessed_tors():
+    rows, notes = email_rows("ot_swapped_lct", tors(), TODAY)
+    assert len(rows) == 8 and not notes  # In Charge / Preceptorship is a TOR-only rule
 
 
 def test_no_start_date_column_is_reported():

@@ -31,13 +31,13 @@ Each export tile picks the newest file in your Downloads folder whose name start
 - Inputs: CSV, XLSX, XLSM, XLS exports (≤200 MB each). The header row is detected within the first 50 rows; column names match case- and whitespace-insensitively. See `AUDIT_SPEC_TEMPLATE.md` to request a new audit.
 - After a run: **Download all audits** gives one ZIP with every audit workbook plus the run report. The **run report CSV** opens in Excel with a summary (date, audits run, succeeded/warnings/failed, total findings) followed by one row per audit: source file, rows read, findings, employees flagged, findings by type, portfolio matched/unmatched, Excel file name, run time and numbered notes.
 - Unprocessed TORs flags requests created before the cutoff whose Status is **Submitted, Pending, Suspended, Suspendu, Soumis or En attente** (English and French; case and accents ignored). Refused/Refusé, Supprimé (deleted) and blank are not flagged. The list is `TOR_OPEN_STATUSES` in `audit_suite/audits/rules.py`.
-- CTO/OTO/STO cascade: the **Employee emails** section lists employees whose leave is estimated to have cascaded to LOA (searchable by EE ID or name), pre-selects those occurrences and fills the employee email from Employee Details.
+- CTO/OTO/STO cascade: the **Employee emails** section lists employees whose leave is estimated to have cascaded to LOA (searchable by EE ID or name), lists only Hours Mismatched occurrences (pre-selecting those with estimated LOA) and fills the employee email from Employee Details.
 - Audit output: `[SUS] Audit - <audit name> YYYY-MM-DD.xlsx` with a single **Audit Results** sheet. Run notes (portfolio fallbacks, duplicate department paths, unmatched rows, skipped blank rows) are shown on screen and in the downloadable **run report CSV**, not in the workbook.
 - HR output: `HR_Enriched_YYYY-MM-DD_HHMM.xlsx` (`Enriched Data`, plus optional report sheets). Text starting with `=` is stored as text, never as a formula.
 
 ## Outlook drafts
 
-Available for every audit except the CTO/OTO/STO cascade (which has its own per-employee draft) once PC Portfolio details are added. Subject and wording live in `audit_suite/audits/email_templates.py` (plain text; blank line = new paragraph). The Unprocessed TORs email fills in the TOR count and the day count from the cutoff you choose. Standard rules: sent on behalf of `mySchedulehelpline@fraserhealth.ca`; rows with a blank coordinator, Sustainment Team or no Portfolio Email are left out of the attachment **and** their contacts are not emailed; the attachment is a filtered copy and the full workbook is unchanged.
+Available for every audit once PC Portfolio details are added (the CTO/OTO/STO cascade also has per-employee drafts). Subject and wording live in `audit_suite/audits/email_templates.py` (plain text; blank line = new paragraph). The Unprocessed TORs email fills in the TOR count and the day count from the cutoff you choose. Standard rules: sent on behalf of `mySchedulehelpline@fraserhealth.ca`; rows with a blank coordinator, Sustainment Team or no Portfolio Email are left out of the attachment **and** their contacts are not emailed; the attachment is a filtered copy and the full workbook is unchanged.
 
 **Send audit emails to** (switch above the results, applies to every audit email, including the CTO/OTO/STO employee drafts' CC):
 - *Portfolio contacts (PCs)*: To = unique Portfolio Emails (help-line address removed); CC = help line + the rows' coordinators.
@@ -45,7 +45,8 @@ Available for every audit except the CTO/OTO/STO cascade (which has its own per-
 - Contacts and the coordinator → leader map are in `audit_suite/config.py` (`COORDINATOR_EMAILS`, `LEADER_EMAILS`, `COORDINATOR_LEADERS`); update them there when the org chart changes. Each email button shows the To/CC it will use.
 
 **Email-only filters** (the downloaded workbooks stay complete; only the email attachment and its recipients are filtered, and each email button says what was held back):
-- Every audit: rows whose *Subtype Name* is **In Charge** or **Preceptorship** are kept separate and never emailed.
+- Unprocessed TORs: rows whose *Subtype Name* is **In Charge** or **Preceptorship** are kept separate and never emailed.
+- CTO/OTO/STO cascade: only **Hours Mismatched** rows are emailed (PC, Coordinators and Leaders, combined and employee drafts); Hours Match rows stay in the Excel file.
 - Unprocessed TORs: **Pending / En attente** TORs whose *Start Date* is after today are not emailed (on the 9th, Pending TORs starting on the 10th or later are left out). Submitted, Soumis, Suspended and Suspendu are unaffected.
 - Column names are matched loosely (case, spacing and punctuation ignored). If a Start Date or Subtype column cannot be found, a note says so and that filter is skipped.
 
@@ -53,7 +54,7 @@ Available for every audit except the CTO/OTO/STO cascade (which has its own per-
 
 **PC Portfolio Enrichment Only (several files)**: upload one or more already-filtered tables in Step 2; they are enriched together in one run. Per file you set the audit name (used for the Excel file and email; defaults to the file name without `[SUS] Audit -` and the date), the employee ID / date match columns, the email subject and a 1-2 line "what to action" text. Each file gets its own result card with an Outlook draft button (PCs or Coordinators and Leaders) and can be picked in *Email several audits together*. These files are pre-filtered, so no audit rules or email-only filters are applied; the standard recipient rules (no Sustainment Team, blank coordinator or no-portfolio rows) still apply. A table sent from File Fresh joins the file list.
 
-**Audit accuracy rules** (see each audit's *Steps*, kept in `audits/steps.py`): 43/843 counts only stat codes 43 and 843 (not 143.1 or 1043); OT work rules match OT as its own word (not Rotating/Hotel); Non-Casual is not Casual; NBA and NCO codes are matched by code number (521, 522, 96.1, 96.2, 98.1) so spacing differences don't matter; LOA is matched as a word (not Float); hours/balances accept H:MM, decimal hours, (H:MM) and Excel number/time cells, and unreadable balances are counted in the run notes.
+**Audit accuracy rules** (see each audit's *Steps*, kept in `audits/steps.py`): 43/843 counts only stat codes 43 and 843 (not 143.1 or 1043); OT work rules match OT as its own word (not Rotating/Hotel); Non-Casual is not Casual, and 131.1-LOA Vac Grtr 20 is never flagged in the casuals audit; NBA and NCO codes are matched by code number (521, 522, 96.1, 96.2, 98.1) so spacing differences don't matter; LOA is matched as a word (not Float); hours/balances accept H:MM, decimal hours, (H:MM) and Excel number/time cells, and unreadable balances are counted in the run notes.
 
 ## Reliability
 

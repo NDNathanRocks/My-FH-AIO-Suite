@@ -21,6 +21,7 @@ SUBJECTS = {
     "casuals_loa": "Action Required - Casual EE's with LOA 1##.1 Paycodes",
     "negative_accrual": "Action Required - Negative Accrual Bank Audit",
     "nba_oc_72": "Action Required - NBA On-Call Hours Coding",
+    "leave_cascade": "Action Required - CTO, OTO and STO Leave Cascading to LOA",
 }
 
 BODIES = {
@@ -87,6 +88,14 @@ The first 72 eligible hours must be coded to <b>521-NBA OC Less 72</b>. Only hou
 Please review and correct the flagged entries, then reply with your findings.""",
 }
 
+BODIES["leave_cascade"] = """Hello,
+
+We identified CTO, OTO and/or STO leave where the employee did not have enough banked hours, so part of the leave may have cascaded to a Leave of Absence (LOA). The attachment shows the estimated hours cascaded to LOA for each occurrence.
+
+Please review the flagged entries, correct the leave coding where needed and follow up with the employees affected.
+
+Please reply with your findings once the review is complete."""
+
 # One or two lines per audit for the list at the top of the combined ("several audits") email,
 # so recipients see what each attachment needs. Taken from the full wording above.
 SUMMARIES = {
@@ -103,6 +112,8 @@ SUMMARIES = {
                         "entries for the reporting period, including stat holiday coding.",
     "nba_oc_72": "NBA on-call hours that may be on the wrong pay code: the first 72 hours go to 521-NBA OC Less 72, "
                  "only hours over 72 go to 522-NBA OC Grtr 72.",
+    "leave_cascade": "CTO, OTO or STO leave without enough banked hours that may have cascaded to LOA. Please review "
+                     "and correct the leave coding, and follow up with the employees.",
 }
 
 # Email for a pre-filtered file run through PC Portfolio Enrichment (no audit rules).

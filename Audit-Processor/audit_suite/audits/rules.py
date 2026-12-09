@@ -13,6 +13,7 @@ from ..common.text import clean_text, contains, employee_key, sort_if_present, t
 
 STAT_CODE_RE = r"(?<![\d.])8?43(?![\d])"
 OT_WORK_RULE_RE = r"(?i)(?<![a-z])OT(?![a-z])"  # OT as its own word ('OT 1.5', 'OT2'), not 'Rotating'/'Hotel'
+CASUAL_LOA_EXCEPTION_RE = r"(?i)\s*131\.1\s*-\s*LOA\s+Vac\s+Grtr\s+20\s*"
 CASUAL_RE = r"(?i)(?<!non-)(?<!non )\bCasual\b"
 
 
@@ -87,8 +88,11 @@ def audit_unprocessed_tors(frame, cutoff_date=None, today=None, **_):
 
 def audit_casuals_loa(frame, **_):
     casual = frame["Worker Type"].fillna("").astype(str).str.contains(CASUAL_RE, regex=True)
-    paycode = frame["Pay Code Name"].fillna("").astype(str).str.contains(r"(?<!\d)1\d{2}\.1(?!\d)", regex=True)
-    result = frame.loc[casual & paycode].copy()
+    codes = frame["Pay Code Name"].fillna("").astype(str)
+    paycode = codes.str.contains(r"(?<!\d)1\d{2}\.1(?!\d)", regex=True)
+    # Owner's only exception: 131.1-LOA Vac Grtr 20 is allowed for casuals, never flagged.
+    exception = codes.str.fullmatch(CASUAL_LOA_EXCEPTION_RE)
+    result = frame.loc[casual & paycode & ~exception].copy()
     result.insert(0, "Audit Finding", "Casual worker with LOA 1##.1 pay code")
     return sort_if_present(result, ("EE ID", "Pay Code Name")).reset_index(drop=True)
 

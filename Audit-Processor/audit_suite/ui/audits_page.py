@@ -158,8 +158,8 @@ def _result_card(run):
     result = run.result
     # Actions first, so they are always reachable even on very large results.
     st.download_button("Download full Excel audit file", run.payload, run.filename, XLSX_MIME, key=f"download_{run.key}", width="stretch")
-    # Portfolio-wide draft (not for the leave cascade: it has no body text; it uses employee drafts instead).
-    if (audit is not None and audit.email_subject and audit.key != "leave_cascade"
+    # Portfolio-wide draft (the leave cascade also has per-employee drafts below; only Hours Mismatched rows are emailed).
+    if (audit is not None and audit.email_subject
             and all(c in result.columns for c in ("Portfolio Email", "Coordinator Name"))):
         mode = _email_mode()
         if st.button(f"Create and open Outlook email draft ({RECIPIENT_MODES[mode]})", key=f"email_{run.key}", width="stretch"):
@@ -204,9 +204,9 @@ def _recipient_preview(result, mode, audit=None):
 
 
 def _emailable_runs(runs):
-    """Audits that can go in a portfolio/coordinator email (not the employee-facing leave cascade)."""
+    """Audits that can go in a portfolio/coordinator email."""
     return [r for r in runs if r.status != "failed" and r.audit is not None and r.audit.email_subject
-            and r.audit.key != "leave_cascade" and r.result is not None and len(r.result)
+            and r.result is not None and len(r.result)
             and all(c in r.result.columns for c in ("Portfolio Email", "Coordinator Name"))]
 
 
@@ -280,7 +280,11 @@ def _leave_email_tools(audit, result):
                       placeholder="Choose an employee", key="leave_email_pick")
     if not ee:
         return
-    matches = result[keys.eq(ee)]
+    # Only Hours Mismatched occurrences are emailed; Hours Match rows stay in the Excel file.
+    matches = result[keys.eq(ee) & result["Audit Finding"].ne("Hours Match")]
+    if matches.empty:
+        st.info("This employee's leave all matched their banked hours (Hours Match), so there is nothing to email.")
+        return
     labels = {idx: f"{clean_text(row['Start Date'])} · {row['Leave Type']} · {row['Estimated Cascaded to LOA']} estimated LOA"
               for idx, row in matches.iterrows()}
     default = [idx for idx in labels if minutes.loc[idx] > 0]
