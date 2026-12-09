@@ -21,8 +21,13 @@ _LEAVE_RE = re.compile(r"\b(STO|CTO|OTO)\s+Leave\b", re.I)
 _LEAVE_FILTER_RE = re.compile(r"\b(?:STO|CTO|OTO)\s+Leave\b", re.I)
 
 
-def _first_nonblank(ts, column):
-    return next((clean_text(v) for v in ts[column] if clean_text(v)), "") if column in ts else ""
+def _first_nonblank_by_ee(ts: pd.DataFrame, column: str) -> dict:
+    """First non-blank value of *column* per employee, in file order (blank when the column is missing)."""
+    if column not in ts:
+        return {}
+    values = ts[column].map(clean_text)
+    keep = values.ne("")
+    return values[keep].groupby(ts.loc[keep, "_ee"], sort=False).first().to_dict()
 
 
 def audit_leave_cascade(schedule: pd.DataFrame, time_summary: pd.DataFrame) -> pd.DataFrame:
@@ -37,15 +42,31 @@ def audit_leave_cascade(schedule: pd.DataFrame, time_summary: pd.DataFrame) -> p
     time_summary["_pc"] = time_summary["Pay Code Name"].map(clean_text)
     leaves = schedule[schedule["_pc"].str.contains(_LEAVE_FILTER_RE, na=False)].copy()
     leaves["Leave Type"] = leaves["_pc"].str.extract(_LEAVE_RE, expand=False).str.upper()
-    loa_employees = set(time_summary.loc[time_summary["_pc"].str.contains("LOA", case=False, na=False), "_ee"])
+    ts_is_loa = time_summary["_pc"].str.contains("LOA", case=False, na=False)
+    loa_employees = set(time_summary.loc[ts_is_loa, "_ee"])
     leaves = leaves[leaves["_ee"].isin(loa_employees)].sort_values(["_ee", "_date"], kind="stable")
+    # A blank/unreadable Duration used to crash the whole audit (NaN); count it as 0:00 and say so.
+    unreadable = int(leaves["_minutes"].isna().sum())
+    leaves["_minutes"] = pd.to_numeric(leaves["_minutes"], errors="coerce").fillna(0.0)
+
+    # Per-employee totals computed once (previously re-filtered the whole Time Summary for
+    # every employee, which took minutes on a full all-locations export). Same sums.
+    ts_minutes = pd.to_numeric(time_summary["_minutes"], errors="coerce").fillna(0.0)
+    sched_minutes = pd.to_numeric(schedule["_minutes"], errors="coerce").fillna(0.0)
+    pc_fold = time_summary["_pc"].str.casefold()
+    code_totals = {leave_type: ts_minutes[pc_fold.eq(code.casefold())].groupby(time_summary["_ee"]).sum().to_dict()
+                   for leave_type, code in CODE_MAP.items()}
+    loa_totals = ts_minutes[ts_is_loa].groupby(time_summary.loc[ts_is_loa, "_ee"]).sum().to_dict()
+    sched_is_loa = schedule["_pc"].str.contains("LOA", case=False, na=False)
+    sched_loa_totals = sched_minutes[sched_is_loa].groupby(schedule.loc[sched_is_loa, "_ee"]).sum().to_dict()
+    worker_types = _first_nonblank_by_ee(time_summary, "Worker Type")
+    agreements = _first_nonblank_by_ee(time_summary, "Labour Agreement")
+
     rows, summaries = [], []
     for ee, group in leaves.groupby("_ee", sort=False):
-        ts = time_summary[time_summary["_ee"] == ee]
-        available = {leave_type: float(ts.loc[ts["_pc"].str.casefold().eq(code.casefold()), "_minutes"].fillna(0).sum())
-                     for leave_type, code in CODE_MAP.items()}
-        total_loa = float(ts.loc[ts["_pc"].str.contains("LOA", case=False, na=False), "_minutes"].fillna(0).sum())
-        scheduled_loa = float(schedule.loc[(schedule["_ee"] == ee) & schedule["_pc"].str.contains("LOA", case=False, na=False), "_minutes"].fillna(0).sum())
+        available = {leave_type: float(code_totals[leave_type].get(ee, 0.0)) for leave_type in CODE_MAP}
+        total_loa = float(loa_totals.get(ee, 0.0))
+        scheduled_loa = float(sched_loa_totals.get(ee, 0.0))
         cascade_pool = max(0.0, total_loa - scheduled_loa)
         staged = []
         for idx, row in group.iterrows():
@@ -54,7 +75,7 @@ def audit_leave_cascade(schedule: pd.DataFrame, time_summary: pd.DataFrame) -> p
             matched = min(scheduled, available[leave_type])
             available[leave_type] -= matched
             staged.append((idx, row, matched, max(0.0, scheduled - matched)))
-        worker_type, agreement = _first_nonblank(ts, "Worker Type"), _first_nonblank(ts, "Labour Agreement")
+        worker_type, agreement = worker_types.get(ee, ""), agreements.get(ee, "")
         for _idx, row, matched, shortage in staged:
             estimated = min(shortage, cascade_pool)
             cascade_pool -= estimated
@@ -72,5 +93,7 @@ def audit_leave_cascade(schedule: pd.DataFrame, time_summary: pd.DataFrame) -> p
         if cascade_pool > 0:
             summaries.append(f"EE {ee}: {minutes_to_hhmm(cascade_pool)} LOA hours remained after chronological shortage allocation.")
     result = pd.DataFrame(rows) if rows else pd.DataFrame(columns=RESULT_COLUMNS)
+    if unreadable:
+        summaries.insert(0, f"{unreadable} CTO/OTO/STO leave row(s) had a blank or unreadable Duration (Hrs) and were counted as 0:00.")
     result.attrs["summary_messages"] = summaries
     return result

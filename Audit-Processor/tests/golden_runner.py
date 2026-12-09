@@ -16,6 +16,7 @@ import pandas as pd
 import fixtures as fx
 
 TOR_CUTOFF = date(2026, 10, 10)
+TOR_TODAY = date(2026, 11, 3)  # day the golden file was recorded ("Days Since Creation" depends on it)
 VOLATILE = {"Days Since Creation"}
 
 
@@ -58,7 +59,7 @@ def run_all(m) -> dict:
             continue
         for kind in ("csv", "xlsx"):
             src = upload(audit.source_key, fx.SOURCES[audit.source_key], kind)
-            opts = {"cutoff_date": TOR_CUTOFF} if key == "unprocessed_tors" else {}
+            opts = {"cutoff_date": TOR_CUTOFF, "today": TOR_TODAY} if key == "unprocessed_tors" else {}
             result, payload, filename = m.process_audit(audit, src, None, None, opts, None)
             out[f"{key}|{kind}|plain"] = {"frame": frame_record(result), "filename": filename.replace(str(date.today()), "DATE")}
             if kind == "csv":

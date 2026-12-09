@@ -2,6 +2,8 @@
 with an ``Audit Finding`` column first. Rules never modify the input frame."""
 from __future__ import annotations
 
+import unicodedata
+
 from datetime import date, timedelta
 
 import pandas as pd
@@ -42,11 +44,26 @@ def audit_ot_swapped_lct(frame, **_):
     return sort_if_present(result, ("Employee ID", "Start Date Time")).reset_index(drop=True)
 
 
+# TOR statuses still waiting on action, in English and French (as shown in the MySchedule export filter).
+# Owner's selection: En attente, Pending, Soumis, Submitted, Supprimé, Suspended (not Refusé/Refused/blank).
+TOR_OPEN_STATUSES = ("Submitted", "Pending", "Soumis", "En attente", "Suspended", "Supprimé")
+
+
+def _status_key(value) -> str:
+    """Case-, accent- and space-insensitive status ('Supprimé' == 'supprime', ' En  attente ' == 'en attente')."""
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return " ".join(text.split()).casefold()
+
+
+_TOR_OPEN_KEYS = {_status_key(s) for s in TOR_OPEN_STATUSES}
+
+
 def audit_unprocessed_tors(frame, cutoff_date=None, today=None, **_):
     today = today or date.today()
     cutoff_date = cutoff_date or today - timedelta(days=3)
     created = pd.to_datetime(frame["Creation Date"].map(clean_text), errors="coerce", dayfirst=True, format="mixed")
-    matched = frame["Status"].fillna("").astype(str).str.strip().str.casefold().isin({"pending", "submitted"}) & (created.dt.date < cutoff_date)
+    matched = frame["Status"].fillna("").map(_status_key).isin(_TOR_OPEN_KEYS) & (created.dt.date < cutoff_date)
     result = frame.loc[matched].copy()
     result.insert(0, "Audit Finding", f"Unprocessed TOR created before {cutoff_date.strftime('%d %b %Y')}")
     if not result.empty:

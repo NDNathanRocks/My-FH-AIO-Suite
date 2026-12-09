@@ -53,12 +53,14 @@ def time_to_minutes(value):
 
 
 def minutes_to_hhmm(minutes) -> str:
-    minutes = max(0, int(round(float(minutes or 0))))
+    minutes = 0.0 if minutes is None or pd.isna(minutes) else float(minutes)  # blank/NaN -> 0
+    minutes = max(0, int(round(minutes)))
     return f"{minutes // 60}:{minutes % 60:02d}"
 
 
 def natural_duration(minutes) -> str:
-    minutes = max(0, int(round(float(minutes or 0))))
+    minutes = 0.0 if minutes is None or pd.isna(minutes) else float(minutes)  # blank/NaN -> 0
+    minutes = max(0, int(round(minutes)))
     hours, mins = divmod(minutes, 60)
     parts = []
     if hours:

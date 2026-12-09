@@ -58,7 +58,7 @@ AUDITS: dict[str, AuditDefinition] = {a.key: a for a in (
         ("EE ID", "Status", "Creation Date", "Time-off Request ID"), ("EE ID", "Status", "Creation Date"), "EE ID",
         SUBJECTS["unprocessed_tors"], BODIES["unprocessed_tors"],
         ("Open Scheduling - Time Off Requests - Details.", "Select all home locations and the current pay period.",
-         "Choose the cutoff date.", "Keep Pending or Submitted requests created before the cutoff."),
+         "Choose the cutoff date.", "Keep requests created before the cutoff whose Status is Submitted, Pending, Suspended, Supprimé, Soumis or En attente (English and French)."),
         rules.audit_unprocessed_tors),
     AuditDefinition(
         "casuals_loa", "Casuals with LOA 1##.1 paycodes", "time_summary_current_pay_period", "Time Summary by Pay Code", KRONOS + "3358", CPP,

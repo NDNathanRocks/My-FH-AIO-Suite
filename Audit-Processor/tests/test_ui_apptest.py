@@ -85,3 +85,65 @@ def test_ot_audit_offers_outlook_draft_button():
     next(b for b in at.button if b.label == "Run selected items").click().run()
     assert not at.exception
     assert any(b.label == "Create and open Outlook email draft" for b in at.button)
+
+
+def _leave_cascade_app(details=True):
+    at = _app()
+    at.session_state["workflow_stage"] = 3
+    at.session_state["chosen_audits"] = ["leave_cascade", "unprocessed_tors"]
+    at.session_state["chosen_portfolio_only"] = False
+    cache = {"schedule_by_paycode_cpp": _mem("s", fx.SCHEDULE_BY_PAYCODE),
+             "time_summary_current_pay_period": _mem("ts", fx.TIME_SUMMARY),
+             "tor_details_cpp": _mem("tor", fx.TOR_DETAILS),
+             "schedule_audit": _mem("sa", fx.SCHEDULE_AUDIT), "supervisor_portfolio": _mem("sp", fx.SUPERVISOR)}
+    if details:
+        cache["employee_details"] = _mem("ed", (["EmployeeNumber", "Email", "Employee Name"], [["6001", "tia@example.org", "Tia"]]))
+    at.session_state["upload_cache"] = cache
+    at.session_state["run_config"] = {"selected": ["leave_cascade", "unprocessed_tors"], "tool": False,
+                                      "portfolio_choices": {"leave_cascade": True, "unprocessed_tors": False},
+                                      "options": {"leave_cascade": {"portfolio_id_column": "EE ID"}, "unprocessed_tors": {}},
+                                      "employee_details_enabled": details}
+    at.run()
+    next(b for b in at.button if b.label == "Run selected items").click().run()
+    assert not at.exception
+    return at
+
+
+def test_leave_cascade_card_has_download_and_employee_email_picker(monkeypatch):
+    at = _leave_cascade_app()
+    labels = [b.label for b in at.get("download_button")]
+    assert labels.count("Download full Excel audit file") == 2
+    assert any(label.startswith("⬇ Download all audits") for label in labels)
+    pick = at.selectbox(key="leave_email_pick")
+    assert pick.options and "6001" in pick.options[0]  # only employees with estimated LOA are offered
+    pick.set_value("6001").run()
+    assert not at.exception
+    rows = at.multiselect(key="leave_email_rows_6001")
+    assert rows.value, "cascaded occurrences are pre-selected"
+    assert any("tia@example.org" in c.value for c in at.caption)
+    assert any(b.label == "Create employee Outlook draft" and not b.disabled for b in at.button)
+
+
+def test_download_all_zip_and_detailed_report():
+    import csv
+    import io
+    import zipfile
+    from datetime import datetime
+    from audit_suite.audits.runner import all_results_zip, run_report_csv
+    at = _leave_cascade_app()
+    runs = at.session_state["audit_results"]
+    when = datetime(2026, 12, 9, 14, 30)
+    with zipfile.ZipFile(io.BytesIO(all_results_zip(runs, when))) as zf:
+        names = sorted(zf.namelist())
+    assert len([n for n in names if n.endswith(".xlsx")]) == 2
+    assert "Audit run report 2026-12-09 1430.csv" in names
+    rows = list(csv.reader(io.StringIO(run_report_csv(runs, when).decode("utf-8-sig"))))
+    summary = {r[0]: r[1] for r in rows if len(r) == 2}
+    assert summary["Audits run"] == "2" and summary["Generated"] == "09 Dec 2026 14:30"
+    header = next(r for r in rows if r and r[0] == "#")
+    for col in ("Audit", "Result", "Source file(s)", "Findings", "Employees flagged", "Findings by type",
+                "Portfolio matched", "No matched portfolio", "Excel file", "Notes"):
+        assert col in header
+    leave = dict(zip(header, next(r for r in rows if r and r[0] == "1")))
+    assert leave["Audit"].startswith("CTO, OTO") and leave["Result"] == "Completed with warnings"
+    assert "Hours Mismatched" in leave["Findings by type"] and leave["Notes"].startswith("1) ")

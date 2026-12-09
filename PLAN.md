@@ -19,6 +19,7 @@ Source of truth: `PROMPT.MD`. Status legend: [x] done · [~] partial · [ ] open
 - [x] Stage 2 – Outlook-Export: core module, manifest + reconciliation + retry, safe migration, tests.
 - [x] Stage 3 – RFP: regression tests for transformations, safe fixes only.
 - [x] Stage 4 – Macro-Vision + per-project READMEs + final validation sweep.
+- [x] Stage 9 – Audits: CTO/OTO/STO cascade fixed (crash on blank Duration; per-employee scans made it take minutes on full exports; downloads/actions moved to the top of each card; one card can no longer hide the others; visible Employee emails picker). Download all audits (ZIP) + detailed run report CSV. Unprocessed TORs: EN/FR open statuses (owner list incl. Supprimé). Tests `tests/test_audit_fixes.py`, new AppTests.
 - [x] Stage 8 – RFP "Generate New RFPs – All Agencies" as the main option; one Excel session and one tracker save for all agencies; same per-agency output as single-agency "Only new" (equivalence test `tests/test_all_agencies.py`). One-agency flow moved to an Advanced section, unchanged. Owner request.
 - [x] Stage 7 – Outlook-Export run log: scrollbar, follow-latest, filter, next error/warning, copy (`exporter_core/log_buffer.py`). RFP reliability: bugs 23–28 (duplicate app windows, orphan/hijacked Excel, slow "Only new RFPs"); tests `tests/test_reliability_fixes.py`.
 - [x] Stage 6 – File Fresh for large files (preview-first, on-click full processing, Arrow-vectorised cleaning, Excel→CSV quick convert, column shortlist tools); Kronos audits renamed **MySchedule Pro Audits** with Downloads auto-find per export (`audit_suite/downloads.py`, tests `test_downloads.py`).
@@ -85,7 +86,7 @@ Differences: shared header styling, formula-like text kept as text, per-tool iso
 
 ## Known issues
 
-- `tests/test_parity_audits.py::test_findings_identical_to_legacy` fails on a clean checkout (before File Fresh): the Unprocessed TORs golden output contains an age-in-days value that depends on the date the golden file was recorded (e.g. 33 vs 67). Needs a fixed "today" in the test; not changed yet.
+- Fixed: `test_findings_identical_to_legacy` was date-dependent; the golden runner now pins "today" to the day the golden file was recorded.
 
 ## Remaining limitations / target-machine validation
 

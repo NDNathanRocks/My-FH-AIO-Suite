@@ -27,7 +27,7 @@ def test_one_failed_tool_does_not_stop_others():
     assert runs[1].error.startswith("ZeroDivisionError")
     assert runs[2].findings == 1 and runs[2].rows_read == len(fx.TIME_SUMMARY[1])
     report = run_report_frame(runs)
-    assert list(report["Status"]) == ["failed", "failed", "success"]
+    assert list(report["Result"]) == ["Failed", "Failed", "Succeeded"]
 
 
 def test_unmatched_portfolio_marks_warning():

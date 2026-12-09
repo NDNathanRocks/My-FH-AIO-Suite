@@ -29,6 +29,9 @@ Each export tile picks the newest file in your Downloads folder whose name start
 ## Inputs and outputs
 
 - Inputs: CSV, XLSX, XLSM, XLS exports (≤200 MB each). The header row is detected within the first 50 rows; column names match case- and whitespace-insensitively. See `AUDIT_SPEC_TEMPLATE.md` to request a new audit.
+- After a run: **Download all audits** gives one ZIP with every audit workbook plus the run report. The **run report CSV** opens in Excel with a summary (date, audits run, succeeded/warnings/failed, total findings) followed by one row per audit: source file, rows read, findings, employees flagged, findings by type, portfolio matched/unmatched, Excel file name, run time and numbered notes.
+- Unprocessed TORs flags requests created before the cutoff whose Status is **Submitted, Pending, Suspended, Supprimé, Soumis or En attente** (English and French; case and accents ignored). Refused/Refusé and blank are not flagged. The list is `TOR_OPEN_STATUSES` in `audit_suite/audits/rules.py`.
+- CTO/OTO/STO cascade: the **Employee emails** section lists employees whose leave is estimated to have cascaded to LOA (searchable by EE ID or name), pre-selects those occurrences and fills the employee email from Employee Details.
 - Audit output: `[SUS] Audit - <audit name> YYYY-MM-DD.xlsx` with a single **Audit Results** sheet. Run notes (portfolio fallbacks, duplicate department paths, unmatched rows, skipped blank rows) are shown on screen and in the downloadable **run report CSV**, not in the workbook.
 - HR output: `HR_Enriched_YYYY-MM-DD_HHMM.xlsx` (`Enriched Data`, plus optional report sheets). Text starting with `=` is stored as text, never as a formula.
 

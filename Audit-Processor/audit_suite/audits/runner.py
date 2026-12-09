@@ -1,9 +1,13 @@
 """Run audits with per-tool error isolation and explicit counts."""
 from __future__ import annotations
 
+import csv
+import io
 import logging
+import time
+import zipfile
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from typing import Callable, Optional
 
 import pandas as pd
@@ -11,7 +15,7 @@ import pandas as pd
 from ..common.excel import audit_workbook_bytes
 from ..common.files import InputFileError, detect_existing_table, read_raw, read_table
 from ..common.text import clean_text, employee_key, safe_filename
-from ..config import (DATE_FMT, EMPLOYEE_DETAILS_EXPECTED, EMPLOYEE_DETAILS_REQUIRED,
+from ..config import (DATE_FMT, EMPLOYEE_ID_ALIASES, EMPLOYEE_DETAILS_EXPECTED, EMPLOYEE_DETAILS_REQUIRED,
                       TIME_SUMMARY_EXPECTED, TIME_SUMMARY_REQUIRED)
 from ..portfolio import add_location_portfolio
 from .leave_cascade import audit_leave_cascade
@@ -39,11 +43,54 @@ class ToolRun:
     payload: Optional[bytes] = None
     filename: Optional[str] = None
     audit: Optional[AuditDefinition] = None
+    seconds: float = 0.0
+    source_files: list[str] = field(default_factory=list)
+
+    def employees_flagged(self) -> Optional[int]:
+        if self.result is None or self.result.empty:
+            return 0 if self.result is not None else None
+        columns = [self.audit.employee_id_column] if self.audit is not None else []
+        columns += ["EE ID", *EMPLOYEE_ID_ALIASES]
+        column = next((c for c in columns if c and c in self.result.columns), None)
+        if column is None:
+            return None
+        keys = self.result[column].map(employee_key)
+        return int(keys[keys.ne("")].nunique())
+
+    def finding_breakdown(self) -> str:
+        if self.result is None or self.result.empty or "Audit Finding" not in self.result.columns:
+            return ""
+        counts = self.result["Audit Finding"].map(clean_text).value_counts()
+        return "; ".join(f"{name}: {count:,}" for name, count in counts.items())
+
+    def portfolio_counts(self) -> tuple[Optional[int], Optional[int]]:
+        if self.result is None or "Portfolio Description" not in self.result.columns:
+            return None, None
+        unmatched = int(self.result["Portfolio Description"].eq("No Matched Portfolio").sum())
+        return len(self.result) - unmatched, unmatched
 
     def as_report_row(self) -> dict:
-        return {"Tool": self.name, "Status": self.status, "Rows read": self.rows_read,
-                "Blank rows skipped": self.blank_rows_skipped, "Findings": self.findings,
-                "Notes": " | ".join(self.notes), "Error": self.error or ""}
+        matched, unmatched = self.portfolio_counts()
+        employees = self.employees_flagged()
+        return {
+            "Audit": self.name,
+            "Result": STATUS_TEXT.get(self.status, self.status),
+            "Source file(s)": "; ".join(self.source_files),
+            "Rows read": self.rows_read,
+            "Blank rows skipped": self.blank_rows_skipped,
+            "Findings": self.findings,
+            "Employees flagged": "" if employees is None else employees,
+            "Findings by type": self.finding_breakdown(),
+            "Portfolio matched": "" if matched is None else matched,
+            "No matched portfolio": "" if unmatched is None else unmatched,
+            "Excel file": self.filename or "",
+            "Run time (sec)": round(self.seconds, 1),
+            "Notes": "\n".join(f"{i}) {note}" for i, note in enumerate(self.notes, 1)),
+            "Error": self.error or "",
+        }
+
+
+STATUS_TEXT = {"success": "Succeeded", "warning": "Completed with warnings", "failed": "Failed"}
 
 
 def _apply_portfolio(result, id_column, schedule_audit, supervisor, portfolio_match):
@@ -101,15 +148,19 @@ def read_employee_details(uploaded_file) -> pd.DataFrame:
 def run_tool(key: str, name: str, fn: Callable[[], tuple], audit=None) -> ToolRun:
     """Execute one tool; any exception becomes a failed ToolRun instead of stopping the queue."""
     run = ToolRun(key=key, name=name, audit=audit)
+    started = time.perf_counter()
     try:
         result, payload, filename = fn()
     except InputFileError as exc:
         run.status, run.error = "failed", str(exc)
+        run.seconds = time.perf_counter() - started
         return run
     except Exception as exc:  # isolate unexpected failures from other tools
         log.exception("Tool failed: %s", key)
         run.status, run.error = "failed", f"{type(exc).__name__}: {exc}"
+        run.seconds = time.perf_counter() - started
         return run
+    run.seconds = time.perf_counter() - started
     run.result, run.payload, run.filename = result, payload, filename
     run.findings = len(result)
     run.rows_read = int(result.attrs.get("rows_read", 0))
@@ -124,3 +175,52 @@ def run_tool(key: str, name: str, fn: Callable[[], tuple], audit=None) -> ToolRu
 
 def run_report_frame(runs: list[ToolRun]) -> pd.DataFrame:
     return pd.DataFrame([r.as_report_row() for r in runs])
+
+
+def run_report_csv(runs: list[ToolRun], generated_at: Optional[datetime] = None) -> bytes:
+    """Readable CSV: a summary block (totals) followed by one row per audit with counts and numbered notes."""
+    generated_at = generated_at or datetime.now()
+    count = {s: sum(r.status == s for r in runs) for s in STATUS_TEXT}
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(["MySchedule Pro Audits - Run Report"])
+    writer.writerow(["Generated", f"{generated_at:%d %b %Y %H:%M}"])
+    writer.writerow(["Audits run", len(runs)])
+    writer.writerow(["Succeeded", count["success"]])
+    writer.writerow(["Completed with warnings", count["warning"]])
+    writer.writerow(["Failed", count["failed"]])
+    writer.writerow(["Total findings", sum(r.findings for r in runs if r.status != "failed")])
+    writer.writerow(["Total rows read", sum(r.rows_read for r in runs)])
+    failed = [r.name for r in runs if r.status == "failed"]
+    if failed:
+        writer.writerow(["Not included (failed)", "; ".join(failed)])
+    writer.writerow([])
+    frame = run_report_frame(runs)
+    writer.writerow(["#", *frame.columns])
+    for i, row in enumerate(frame.itertuples(index=False), 1):
+        writer.writerow([i, *row])
+    return buffer.getvalue().encode("utf-8-sig")
+
+
+def report_filename(generated_at: datetime) -> str:
+    return f"Audit run report {generated_at:%Y-%m-%d %H%M}.csv"
+
+
+def all_results_zip(runs: list[ToolRun], generated_at: Optional[datetime] = None) -> bytes:
+    """Every successful audit workbook plus the run report, in one ZIP."""
+    generated_at = generated_at or datetime.now()
+    buffer = io.BytesIO()
+    used: set[str] = set()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        for run in runs:
+            if run.status == "failed" or not run.payload or not run.filename:
+                continue
+            name, n = run.filename, 2
+            while name.casefold() in used:
+                stem, dot, ext = run.filename.rpartition(".")
+                name = f"{stem} ({n}).{ext}" if dot else f"{run.filename} ({n})"
+                n += 1
+            used.add(name.casefold())
+            zf.writestr(name, run.payload)
+        zf.writestr(report_filename(generated_at), run_report_csv(runs, generated_at))
+    return buffer.getvalue()

@@ -8,8 +8,8 @@ import streamlit as st
 
 from ..audits import AUDITS
 from ..audits.registry import SOURCE_LABELS
-from ..audits.runner import (process_audit, process_leave_cascade, process_portfolio_only,
-                             read_employee_details, run_report_frame, run_tool)
+from ..audits.runner import (all_results_zip, process_audit, process_leave_cascade, process_portfolio_only,
+                             read_employee_details, report_filename, run_report_csv, run_tool)
 from ..common.excel import XLSX_MIME, visible_columns
 from ..common.files import detect_existing_table, read_raw
 from ..common.text import available_date_columns, best_column_match, clean_text, employee_key
@@ -106,6 +106,9 @@ def portfolio_column_pickers(columns, default_id, key_prefix, id_label):
     return id_col, (None if chosen_date == NO_DATE_OPTION else chosen_date), fallback, detected_id
 
 
+NOTES_SHOWN = 25  # more notes are in the run report; thousands of lines froze the page
+
+
 def render_results(runs):
     if not runs:
         st.info("Run the selected audits to see results here.")
@@ -116,58 +119,107 @@ def render_results(runs):
     counts_row([("Tools run", len(runs)), ("Succeeded", totals["success"]), ("With warnings", totals["warning"]), ("Failed", totals["failed"])])
     if totals["failed"]:
         st.error(f"{totals['failed']} tool(s) failed. Their results are not included; other tools completed normally.")
-    report = run_report_frame(runs).to_csv(index=False).encode("utf-8-sig")
-    st.download_button("Download run report (CSV)", report, f"Audit run report {datetime.now():%Y-%m-%d %H%M}.csv", "text/csv",
-                       key="download_run_report")
+    generated_at = st.session_state.get("audit_results_at") or datetime.now()
+    zip_col, report_col = st.columns([3, 2])
+    zip_col.download_button(
+        f"⬇ Download all audits ({sum(r.status != 'failed' for r in runs)} Excel files + run report, ZIP)",
+        lambda: all_results_zip(runs, generated_at), f"MySchedule Pro Audits {generated_at:%Y-%m-%d %H%M}.zip",
+        "application/zip", key="download_all_audits", type="primary", width="stretch",
+        disabled=not any(r.status != "failed" for r in runs))
+    report_col.download_button("Download run report (CSV)", lambda: run_report_csv(runs, generated_at),
+                               report_filename(generated_at), "text/csv", key="download_run_report", width="stretch")
     for run in runs:
-        audit = run.audit
         with st.container(border=True, key=f"result_card_{run.key}"):
-            st.markdown(f"### {STATUS_ICON[run.status]} {run.name}")
-            if run.error:
-                st.error(run.error)
-                continue
-            counts_row([("Rows read", run.rows_read), ("Findings", run.findings), ("Blank rows skipped", run.blank_rows_skipped)])
-            result = run.result
-            if run.notes:
-                with st.expander(f"Run notes ({len(run.notes)})", expanded=run.status == "warning"):
-                    for note in run.notes:
-                        st.write("• " + note)
-            if len(result):
-                st.dataframe(visible_columns(result), width="stretch", hide_index=True, height=330)
-                if audit is not None and audit.key == "leave_cascade":
-                    _leave_email_tools(audit, result)
-            else:
-                st.success("No findings matched the audit rules.")
-            st.download_button("Download full Excel audit file", run.payload, run.filename, XLSX_MIME, key=f"download_{run.key}", width="stretch")
-            if audit is not None and audit.email_subject and all(c in result.columns for c in ("Portfolio Email", "Coordinator Name")):
-                if st.button("Create and open Outlook email draft", key=f"email_{run.key}", width="stretch"):
-                    try:
-                        st.success(f"Outlook draft created with {create_outlook_draft(audit, result):,} attachment row(s).")
-                    except Exception as exc:
-                        st.error(str(exc))
+            try:
+                _result_card(run)
+            except Exception as exc:  # one card must never hide the rest of the page
+                st.error(f"This result could not be displayed: {type(exc).__name__}: {exc}")
+                if run.payload:
+                    st.download_button("Download full Excel audit file", run.payload, run.filename, XLSX_MIME,
+                                       key=f"download_fallback_{run.key}", width="stretch")
+
+
+def _result_card(run):
+    audit = run.audit
+    st.markdown(f"### {STATUS_ICON[run.status]} {run.name}")
+    if run.error:
+        st.error(run.error)
+        return
+    counts_row([("Rows read", run.rows_read), ("Findings", run.findings), ("Blank rows skipped", run.blank_rows_skipped)])
+    result = run.result
+    # Actions first, so they are always reachable even on very large results.
+    st.download_button("Download full Excel audit file", run.payload, run.filename, XLSX_MIME, key=f"download_{run.key}", width="stretch")
+    # Portfolio-wide draft (not for the leave cascade: it has no body text; it uses employee drafts instead).
+    if (audit is not None and audit.email_subject and audit.key != "leave_cascade"
+            and all(c in result.columns for c in ("Portfolio Email", "Coordinator Name"))):
+        if st.button("Create and open Outlook email draft", key=f"email_{run.key}", width="stretch"):
+            try:
+                st.success(f"Outlook draft created with {create_outlook_draft(audit, result):,} attachment row(s).")
+            except Exception as exc:
+                st.error(str(exc))
+    if run.notes:
+        with st.expander(f"Run notes ({len(run.notes)})", expanded=run.status == "warning"):
+            for note in run.notes[:NOTES_SHOWN]:
+                st.write("• " + note)
+            if len(run.notes) > NOTES_SHOWN:
+                st.caption(f"…and {len(run.notes) - NOTES_SHOWN:,} more. All notes are in the run report.")
+    if len(result):
+        if audit is not None and audit.key == "leave_cascade":
+            _leave_email_tools(audit, result)
+        st.dataframe(visible_columns(result), width="stretch", hide_index=True, height=330)
+    else:
+        st.success("No findings matched the audit rules.")
+
+
+def _leave_minutes(result):
+    import pandas as pd
+    return pd.to_numeric(result.get("_estimated_minutes", 0), errors="coerce").fillna(0)
 
 
 def _leave_email_tools(audit, result):
-    with st.expander("Create employee-specific Outlook draft"):
-        ee = st.text_input("Enter EE ID", key="leave_email_ee")
-        matches = result[result["EE ID"].map(employee_key) == employee_key(ee)].copy() if ee else result.iloc[0:0].copy()
-        if ee and matches.empty:
-            st.warning("No rows found for that EE ID.")
-        elif not matches.empty:
-            labels = {idx: f"{clean_text(row['Start Date'])} · {row['Leave Type']} · {row['Estimated Cascaded to LOA']} estimated LOA" for idx, row in matches.iterrows()}
-            chosen = st.multiselect("Select leave occurrences", list(labels), format_func=lambda idx: labels[idx], key="leave_email_rows")
-            details = st.session_state.get("employee_details_data")
-            employee_email = ""
-            if details is not None:
-                found = details[details["_key"] == employee_key(ee)]
-                if not found.empty:
-                    employee_email = clean_text(found.iloc[0]["Email"])
-            st.caption(f"Employee email: {employee_email or 'Blank - complete manually in Outlook'}")
-            if st.button("Create employee Outlook draft", disabled=not chosen, key="leave_email_create"):
-                try:
-                    st.success(f"Draft created with {create_leave_employee_draft(audit, result.loc[chosen], employee_email)} selected row(s).")
-                except Exception as exc:
-                    st.error(str(exc))
+    """Employee-facing drafts: pick an employee whose leave cascaded to LOA, tick occurrences, create the draft."""
+    import pandas as pd
+    st.markdown("#### ✉️ Employee emails")
+    keys = result["EE ID"].map(employee_key)
+    minutes = _leave_minutes(result)
+    cascaded = keys[minutes.gt(0)]
+    show_all = st.toggle("Include employees with no estimated LOA", key="leave_email_all",
+                         help="By default only employees with leave that cascaded to LOA are listed.")
+    pool = keys if show_all else cascaded
+    order = list(dict.fromkeys(pool[pool.ne("")]))
+    if not order:
+        st.info("No leave cascaded to LOA in this run, so there are no employee emails to send."
+                if not show_all else "No employees in the results.")
+        return
+    names = {}
+    for key, (_, row) in zip(keys, result.iterrows()):
+        if key in order and key not in names:
+            total = int(minutes[keys.eq(key)].sum())
+            name = " ".join(filter(None, [clean_text(row.get("First Name")), clean_text(row.get("Last Name"))]))
+            names[key] = f"{clean_text(row['EE ID'])} · {name or 'Name not in file'} · {total // 60}:{total % 60:02d} est. LOA"
+    st.caption(f"{len(cascaded.unique()):,} employee(s) with leave estimated to have cascaded to LOA.")
+    ee = st.selectbox("Employee (type to search by EE ID or name)", order, index=None, format_func=names.get,
+                      placeholder="Choose an employee", key="leave_email_pick")
+    if not ee:
+        return
+    matches = result[keys.eq(ee)]
+    labels = {idx: f"{clean_text(row['Start Date'])} · {row['Leave Type']} · {row['Estimated Cascaded to LOA']} estimated LOA"
+              for idx, row in matches.iterrows()}
+    default = [idx for idx in labels if minutes.loc[idx] > 0]
+    chosen = st.multiselect("Leave occurrences to include", list(labels), default=default, format_func=labels.get,
+                            key=f"leave_email_rows_{ee}")
+    details = st.session_state.get("employee_details_data")
+    employee_email = ""
+    if isinstance(details, pd.DataFrame):
+        found = details[details["_key"] == ee]
+        if not found.empty:
+            employee_email = clean_text(found.iloc[0]["Email"])
+    st.caption(f"Employee email: {employee_email or 'Blank - complete manually in Outlook (add Employee Details in Step 2 to fill it)'}")
+    if st.button("Create employee Outlook draft", disabled=not chosen, key="leave_email_create"):
+        try:
+            st.success(f"Draft created with {create_leave_employee_draft(audit, result.loc[chosen], employee_email)} selected row(s).")
+        except Exception as exc:
+            st.error(str(exc))
 
 
 def _stage_one():
@@ -217,7 +269,8 @@ def _stage_two(selected, tool_selected):
                 except Exception as exc:
                     st.error(f"Could not inspect source columns: {exc}")
             if key == "unprocessed_tors":
-                options[key]["cutoff_date"] = st.date_input("Flag Submitted/Pending TORs created before", date.today() - timedelta(days=3), key="tor_cutoff")
+                options[key]["cutoff_date"] = st.date_input("Flag open TORs created before", date.today() - timedelta(days=3), key="tor_cutoff",
+                                                                 help="Open = Submitted, Pending, Suspended, Supprimé, Soumis or En attente.")
             with st.expander("Steps"):
                 for n, step in enumerate(audit.steps, 1):
                     st.write(f"{n}. {step}")
@@ -338,7 +391,10 @@ def _run_queue(config):
             return process_audit(audit, upload, sa, sp, audit_options, match)
 
         run = run_tool(key, audit.name, job, audit)
+        run.source_files = [u.name for u in (cached_upload(audit.source_key),
+                                             *(cached_upload(x) for x in audit.extra_sources)) if u]
         runs.append(run)
+        st.session_state["audit_results"] = list(runs)  # finished audits survive an interrupted run
         status.write(f"{STATUS_ICON[run.status]} {audit.name}: " + (run.error or f"{run.findings:,} finding(s) from {run.rows_read:,} row(s)"))
         progress.progress(done / total)
     if tool_selected:
@@ -351,6 +407,8 @@ def _run_queue(config):
                                           config.get("tool_date"), config.get("tool_employee_fallback", True), name)
 
         run = run_tool("portfolio_only", name, tool_job)
+        generic = cached_upload("portfolio_only_source")
+        run.source_files = [generic.name] if generic else []
         runs.append(run)
         status.write(f"{STATUS_ICON[run.status]} {name}: " + (run.error or f"{run.findings:,} row(s)"))
         progress.progress(1.0)
@@ -385,6 +443,7 @@ def _stage_three():
     if running:
         try:
             st.session_state.pop("audit_results", None)
+            st.session_state["audit_results_at"] = datetime.now()
             st.session_state["audit_results"] = _run_queue(config)
         finally:
             st.session_state["audit_running"] = False
