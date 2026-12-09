@@ -44,6 +44,13 @@ Available for every audit except the CTO/OTO/STO cascade (which has its own per-
 - *Coordinators and Leaders*: rows with no matched portfolio are also left out. To = the rows' coordinators. CC = help line + each coordinator's leader + every leader not assigned coordinators (Bonnici, Goddard, Sachedina, Tambeau, Vogt).
 - Contacts and the coordinator → leader map are in `audit_suite/config.py` (`COORDINATOR_EMAILS`, `LEADER_EMAILS`, `COORDINATOR_LEADERS`); update them there when the org chart changes. Each email button shows the To/CC it will use.
 
+**Email-only filters** (the downloaded workbooks stay complete; only the email attachment and its recipients are filtered, and each email button says what was held back):
+- Every audit: rows whose *Subtype Name* is **In Charge** or **Preceptorship** are kept separate and never emailed.
+- Unprocessed TORs: **Pending / En attente** TORs whose *Start Date* is after today are not emailed (on the 9th, Pending TORs starting on the 10th or later are left out). Submitted, Soumis, Suspended and Suspendu are unaffected.
+- Column names are matched loosely (case, spacing and punctuation ignored). If a Start Date or Subtype column cannot be found, a note says so and that filter is skipped.
+
+**Email several audits together**: with two or more emailable audit results, the *Email several audits together* button opens a panel. Pick the audits and the recipient mode; it shows the rows each audit adds, the merged To/CC and the subject, then *Create combined Outlook draft* builds one email with one greeting, a section per audit and one Excel attachment per audit. Audits with nothing left to send are skipped.
+
 ## Reliability
 
 - Each audit runs in isolation: a failing audit is reported as failed and the others still finish. Per tool: rows read, findings, blank rows skipped; overall: succeeded / with warnings / failed.

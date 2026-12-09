@@ -166,3 +166,33 @@ def test_recipient_switch_previews_coordinators_and_leaders():
     assert any(b.label == "Create and open Outlook email draft (Coordinators and Leaders)" for b in at.button)
     preview = next(c.value for c in at.caption if c.value.startswith("**To:**"))
     assert "jessica.bonnici@fraserhealth.ca" in preview and "no matched portfolio" in preview
+
+
+def test_combined_email_panel():
+    import pandas as pd
+    from audit_suite.audits import AUDITS
+    from audit_suite.audits.runner import ToolRun
+
+    def run(key, frame):
+        audit = AUDITS[key]
+        return ToolRun(key=key, name=audit.name, result=frame, payload=b"x", filename=f"{key}.xlsx", audit=audit,
+                       findings=len(frame))
+    base = {"Audit Finding": ["f"], "Portfolio Description": ["P"]}
+    runs = [run("unprocessed_tors", pd.DataFrame({**base, "EE ID": ["1"], "Status": ["Submitted"], "Portfolio Email": ["a@x.org"],
+                                                   "Coordinator Name": ["Coordinator 1 - Heather Whitworth"]})),
+            run("ot_swapped_lct", pd.DataFrame({**base, "Employee ID": ["2"], "Portfolio Email": ["b@x.org"],
+                                                 "Coordinator Name": ["Coordinator 6 - Rashika Nand"]}))]
+    at = _app()
+    at.session_state["workflow_stage"] = 3
+    at.session_state["chosen_audits"] = ["unprocessed_tors", "ot_swapped_lct"]
+    at.session_state["run_config"] = {"selected": ["unprocessed_tors", "ot_swapped_lct"], "tool": False, "portfolio_choices": {},
+                                      "options": {}, "employee_details_enabled": False}
+    at.session_state["audit_results"] = runs
+    at.run()
+    next(b for b in at.button if b.key == "combined_open").click().run()
+    assert at.multiselect(key="combined_audits").value == ["unprocessed_tors", "ot_swapped_lct"]
+    at.radio(key="combined_mode").set_value("coordinators").run()
+    assert not at.exception
+    preview = next(c.value for c in at.caption if c.value.startswith("**Subject:**"))
+    assert "Heather.Whitworth@fraserhealth.ca; Rashika.Nand@fraserhealth.ca" in preview and "Attachments: 2" in preview
+    assert not next(b for b in at.button if b.key == "combined_create").disabled

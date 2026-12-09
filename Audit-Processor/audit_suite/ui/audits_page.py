@@ -15,8 +15,8 @@ from ..common.files import detect_existing_table, read_raw
 from ..common.text import available_date_columns, best_column_match, clean_text, employee_key
 from ..config import (DATE_COLUMN_ALIASES, EMPLOYEE_DETAILS_URL, EMPLOYEE_ID_ALIASES, NO_DATE_OPTION,
                       SCHEDULE_AUDIT_URL, SUPERVISOR_PORTFOLIO_URL)
-from ..outlook_drafts import (RECIPIENT_MODES, create_leave_employee_draft, create_outlook_draft, email_details,
-                              leave_employee_email)
+from ..outlook_drafts import (RECIPIENT_MODES, audit_email, combined_email, create_combined_draft,
+                              create_leave_employee_draft, create_outlook_draft, leave_employee_email)
 from .common import (apply_styles, cached_upload, clear_uploaded_data, counts_row, finder_settings_panel, hero,
                      schedule_audit_table, supervisor_table, upload_widget)
 
@@ -134,6 +134,7 @@ def render_results(runs):
              help="Portfolio contacts: To = Portfolio Emails. Coordinators and Leaders: To = the rows' coordinators, "
                   "CC = help line + their leaders (and leaders without assigned coordinators). Sustainment Team, "
                   "blank coordinator and no-matched-portfolio rows are never included.")
+    _combined_email_panel(runs)
     for run in runs:
         with st.container(border=True, key=f"result_card_{run.key}"):
             try:
@@ -164,7 +165,7 @@ def _result_card(run):
                 st.success(f"Outlook draft created with {create_outlook_draft(audit, result, mode):,} attachment row(s).")
             except Exception as exc:
                 st.error(str(exc))
-        _recipient_preview(result, mode)
+        _recipient_preview(result, mode, audit)
     if run.notes:
         with st.expander(f"Run notes ({len(run.notes)})", expanded=run.status == "warning"):
             for note in run.notes[:NOTES_SHOWN]:
@@ -184,15 +185,66 @@ def _email_mode() -> str:
     return mode if mode in RECIPIENT_MODES else "pc"
 
 
-def _recipient_preview(result, mode):
+def _recipient_preview(result, mode, audit=None):
     try:
-        to_values, cc_values, rows = email_details(result, mode)
+        if audit is not None:
+            to_values, cc_values, rows, notes = audit_email(audit, result, mode)
+        else:  # pragma: no cover - kept for callers without an audit
+            from ..outlook_drafts import email_details
+            (to_values, cc_values, rows), notes = email_details(result, mode), []
     except Exception as exc:
         st.caption(f"Recipients: {exc}")
         return
+    held = "".join(f"  \n{note}" for note in notes)
     st.caption(f"**To:** {'; '.join(to_values) or '(none)'}  \n**CC:** {'; '.join(cc_values)}  \n"
                f"Attachment rows: {len(rows):,} of {len(result):,} (Sustainment Team, blank coordinator"
-               f"{' and no matched portfolio' if mode == 'coordinators' else ''} rows left out)")
+               f"{' and no matched portfolio' if mode == 'coordinators' else ''} rows left out){held}")
+
+
+def _emailable_runs(runs):
+    """Audits that can go in a portfolio/coordinator email (not the employee-facing leave cascade)."""
+    return [r for r in runs if r.status != "failed" and r.audit is not None and r.audit.email_subject
+            and r.audit.key != "leave_cascade" and r.result is not None and len(r.result)
+            and all(c in r.result.columns for c in ("Portfolio Email", "Coordinator Name"))]
+
+
+def _combined_email_panel(runs):
+    eligible = _emailable_runs(runs)
+    if len(eligible) < 2:
+        return
+    if st.button("✉️ Email several audits together", key="combined_open", width="stretch"):
+        st.session_state["combined_panel"] = not st.session_state.get("combined_panel", False)
+    if not st.session_state.get("combined_panel"):
+        return
+    with st.container(border=True, key="combined_email_panel"):
+        st.markdown("#### ✉️ One email for several audits")
+        by_key = {r.key: r for r in eligible}
+        chosen = st.multiselect("Audits to include", list(by_key), default=list(by_key), format_func=lambda k: by_key[k].name,
+                                key="combined_audits")
+        mode = st.radio("Send to", list(RECIPIENT_MODES), format_func=RECIPIENT_MODES.get, horizontal=True,
+                        index=list(RECIPIENT_MODES).index(_email_mode()), key="combined_mode")
+        if not chosen:
+            st.info("Choose at least one audit.")
+            return
+        try:
+            email = combined_email([(by_key[k].audit, by_key[k].result) for k in chosen], mode)
+        except Exception as exc:
+            st.error(str(exc))
+            return
+        lines = []
+        for audit, count, notes in email["parts"]:
+            line = f"• **{audit.name}**: {count:,} row(s) attached" if count else f"• **{audit.name}**: nothing to email (left out)"
+            lines += [line] + [f"  – {note}" for note in notes]
+        st.markdown("  \n".join(lines))
+        st.caption(f"**Subject:** {email['subject']}  \n**To:** {'; '.join(email['to']) or '(none)'}  \n"
+                   f"**CC:** {'; '.join(email['cc'])}  \nAttachments: {len(email['attachments'])} Excel file(s)")
+        if st.button("Create combined Outlook draft", type="primary", key="combined_create",
+                     disabled=not (email["attachments"] and email["to"]), width="stretch"):
+            try:
+                made = create_combined_draft([(by_key[k].audit, by_key[k].result) for k in chosen], mode)
+                st.success(f"Outlook draft created with {len(made['attachments'])} audit attachment(s).")
+            except Exception as exc:
+                st.error(str(exc))
 
 
 def _leave_minutes(result):

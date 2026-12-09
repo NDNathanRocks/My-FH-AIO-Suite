@@ -5,6 +5,7 @@ soon as Outlook has saved the draft, so no HR data is left on disk.
 """
 from __future__ import annotations
 
+import html
 import re
 import tempfile
 import time
@@ -145,10 +146,15 @@ def _outlook():
     return pythoncom, win32com.client
 
 
-def _create_draft(subject, to, cc, body_html, attachment_name, attachment_bytes):
+def _create_draft(subject, to, cc, body_html, attachments):
+    """attachments: [(file name, bytes)]; temp copies are deleted once Outlook has saved the draft."""
     pythoncom, client = _outlook()
-    path = temp_dir() / attachment_name
-    path.write_bytes(attachment_bytes)
+    folder = temp_dir()
+    paths = []
+    for attachment_name, attachment_bytes in attachments:
+        path = folder / attachment_name
+        path.write_bytes(attachment_bytes)
+        paths.append(path)
     pythoncom.CoInitialize()
     try:
         mail = client.Dispatch("Outlook.Application").CreateItem(0)
@@ -162,19 +168,34 @@ def _create_draft(subject, to, cc, body_html, attachment_name, attachment_bytes)
         mail.To = to
         mail.CC = cc
         mail.Subject = subject
-        mail.Attachments.Add(str(path.resolve()))
+        for path in paths:
+            mail.Attachments.Add(str(path.resolve()))
         mail.Save()
         mail.GetInspector.Activate()
     finally:
         pythoncom.CoUninitialize()
-        try:
-            path.unlink()
-        except OSError:
-            pass
+        for path in paths:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+def audit_email(audit, frame, mode: str = "pc", today=None):
+    """Everything one audit contributes to an email: (to, cc, attachment rows, notes).
+
+    Rows held back from email (In Charge / Preceptorship, future-dated Pending TORs) are
+    removed first, so they are neither attached nor counted, and do not add recipients.
+    """
+    from .email_filters import email_rows
+    rows, notes = email_rows(audit.key, frame, today)
+    to_values, cc_values, attachment_frame = email_details(rows, mode)
+    attachment_frame.attrs.update(frame.attrs)
+    return to_values, cc_values, attachment_frame, notes
 
 
 def create_outlook_draft(audit, frame, mode: str = "pc") -> int:
-    to_values, cc_values, attachment_frame = email_details(frame, mode)
+    to_values, cc_values, attachment_frame, _notes = audit_email(audit, frame, mode)
     if not to_values:
         raise ValueError("No eligible coordinator recipients were found." if mode == "coordinators"
                          else "No eligible Portfolio Email recipients were found.")
@@ -182,8 +203,45 @@ def create_outlook_draft(audit, frame, mode: str = "pc") -> int:
         raise ValueError("No rows remain for the email attachment after exclusions.")
     name = f"Audit - {safe_filename(audit.name)} {date.today():{DATE_FMT}}.xlsx"
     _create_draft(audit.email_subject, "; ".join(to_values), "; ".join(cc_values), email_body_for(audit, attachment_frame, frame),
-                  name, audit_workbook_bytes(attachment_frame, audit.name, audit.source_name))
+                  [(name, audit_workbook_bytes(attachment_frame, audit.name, audit.source_name))])
     return len(attachment_frame)
+
+
+def combined_email(items, mode: str = "pc", today=None) -> dict:
+    """One email for several audits. items: [(audit, result frame)].
+
+    Returns {to, cc, subject, body, attachments: [(name, bytes)], parts: [(audit, rows, notes)]}.
+    Audits with no emailable rows are left out (and listed in parts with 0 rows).
+    """
+    from .audits.email_templates import to_html
+    to_all, cc_all, attachments, parts, sections = [], [], [], [], []
+    for audit, frame in items:
+        to_values, cc_values, rows, notes = audit_email(audit, frame, mode, today)
+        parts.append((audit, len(rows), notes))
+        if rows.empty or not to_values:
+            continue
+        to_all += to_values
+        cc_all += cc_values
+        attachments.append((f"Audit - {safe_filename(audit.name)} {date.today():{DATE_FMT}}.xlsx",
+                            audit_workbook_bytes(rows, audit.name, audit.source_name)))
+        body = email_body_for(audit, rows, frame)
+        body = re.sub(r"^\s*<p>\s*Hello,?\s*</p>", "", body, flags=re.I)  # one greeting for the whole email
+        sections.append(f"<p><strong><u>{html.escape(audit.name)}</u></strong> ({len(rows):,} row{'s' if len(rows) != 1 else ''})</p>{body}")
+    included = [a for a, n, _ in parts if n]
+    listing = "".join(f"<li>{html.escape(a.name)}</li>" for a in included)
+    intro = to_html("Hello,") + f"<p>Please find attached the following audit{'s' if len(included) != 1 else ''} for your review:</p><ul>{listing}</ul>"
+    subject = (included[0].email_subject if len(included) == 1 and included[0].email_subject
+               else f"Action Required - MySchedule Audits ({len(included)}) {date.today():%d %b %Y}")
+    return {"to": unique_casefold(to_all), "cc": unique_casefold([HELP_EMAIL] + cc_all), "subject": subject,
+            "body": intro + "".join(sections), "attachments": attachments, "parts": parts}
+
+
+def create_combined_draft(items, mode: str = "pc") -> dict:
+    email = combined_email(items, mode)
+    if not email["attachments"] or not email["to"]:
+        raise ValueError("None of the selected audits has rows to email for these recipients.")
+    _create_draft(email["subject"], "; ".join(email["to"]), "; ".join(email["cc"]), email["body"], email["attachments"])
+    return email
 
 
 def leave_employee_email(selected_rows, mode: str = "pc") -> tuple[str, str, list[str]]:
@@ -217,5 +275,5 @@ def create_leave_employee_draft(audit, selected_rows, employee_email, mode: str 
     subject, body, portfolio_emails = leave_employee_email(selected_rows, mode)
     name = f"Audit - {safe_filename(audit.name)} selected rows {date.today():{DATE_FMT}}.xlsx"
     _create_draft(subject, clean_text(employee_email), "; ".join(unique_casefold([HELP_EMAIL] + portfolio_emails)), body,
-                  name, audit_workbook_bytes(selected_rows, audit.name, audit.source_name))
+                  [(name, audit_workbook_bytes(selected_rows, audit.name, audit.source_name))])
     return len(selected_rows)
