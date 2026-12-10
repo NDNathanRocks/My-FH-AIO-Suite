@@ -89,22 +89,25 @@ def test_tor_body_counts_and_days(outlook):
     today = date.today()
     frame = pd.DataFrame({"EE ID": ["1", "2", "3"], "Status": ["Pending"] * 3,
                           "Creation Date": [(today - timedelta(days=10)).strftime("%d/%m/%Y")] * 3})
-    result = audit.processor(frame, cutoff_date=today - timedelta(days=3))
+    result = audit.processor(frame)
     result["Portfolio Email"], result["Coordinator Name"] = "a@x.org", "VCY - A B"
     outlook_drafts.create_outlook_draft(audit, result)
     body = outlook[0].HTMLBody
-    assert "We identified 3 Time Off Requests (TORs) that have remained in Submitted/Pending status for more than three (3) days and have not yet been actioned." in body
+    # No creation-date cutoff any more (Dec 2026), so no "for more than N days" wording.
+    assert "We identified 3 Time Off Requests (TORs) that have remained in Submitted/Pending status and have not yet been actioned." in body
+    assert "more than" not in body and "{" not in body
     assert "Thank you for your attention to this matter." in body
     assert tor_phrase(1) == "1 Time Off Request (TOR) that has" and tor_phrase(603) == "603 Time Off Requests (TORs) that have"
     assert days_phrase(1) == "one (1) day" and days_phrase(14) == "14 days"
 
 
-def test_tor_cutoff_survives_portfolio_enrichment():
+def test_tor_flags_all_open_statuses_after_portfolio_enrichment():
     audit = AUDITS["unprocessed_tors"]
     sched, sup = portfolio()
-    cutoff = date(2026, 10, 10)
-    result, _, _ = process_audit(audit, upload("t", fx.TOR_DETAILS), sched, sup, {"cutoff_date": cutoff}, {"id_column": "EE ID"})
-    assert result.attrs["cutoff_date"] == cutoff
+    # an old saved option (cutoff_date) is ignored, not an error
+    result, _, _ = process_audit(audit, upload("t", fx.TOR_DETAILS), sched, sup, {"cutoff_date": date(2026, 10, 10)},
+                                 {"id_column": "EE ID"})
+    assert sorted(result["EE ID"]) == ["3001", "3002", "3004"] and "cutoff_date" not in result.attrs
 
 
 def test_negative_accrual_extra_paragraph_before_closing():

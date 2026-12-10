@@ -44,11 +44,12 @@ def test_leave_cascade_requires_time_summary():
     assert run.status == "failed" and "Time Summary" in run.error
 
 
-def test_tor_reports_unreadable_dates_and_uses_injected_today():
-    frame = pd.DataFrame({"EE ID": ["1", "2"], "Status": ["Pending", "Pending"], "Creation Date": ["01/10/2026", "not a date"]})
-    result = audit_unprocessed_tors(frame, cutoff_date=date(2026, 10, 5), today=date(2026, 10, 11))
-    assert list(result["Days Since Creation"]) == [10]
-    assert "unreadable Creation Date" in result.attrs["summary_messages"][0]
+def test_tor_flags_unreadable_dates_last_and_uses_injected_today():
+    frame = pd.DataFrame({"EE ID": ["2", "1"], "Status": ["Pending", "Pending"], "Creation Date": ["not a date", "01/10/2026"]})
+    result = audit_unprocessed_tors(frame, today=date(2026, 10, 11))
+    # no cutoff: the unreadable-date TOR is still flagged, listed last with a blank Days Since Creation
+    assert list(result["EE ID"]) == ["1", "2"] and list(result["Days Since Creation"]) == [10, None]
+    assert "blank or unreadable Creation Date" in result.attrs["summary_messages"][0]
 
 
 def test_nba_reports_unreadable_hours():

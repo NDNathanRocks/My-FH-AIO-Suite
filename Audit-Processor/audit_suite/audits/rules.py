@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unicodedata
 
-from datetime import date, timedelta
+from datetime import date
 
 import pandas as pd
 
@@ -67,22 +67,41 @@ def _status_key(value) -> str:
 _TOR_OPEN_KEYS = {_status_key(s) for s in TOR_OPEN_STATUSES}
 
 
-def audit_unprocessed_tors(frame, cutoff_date=None, today=None, **_):
+TOR_FINDING = "Unprocessed TOR (open status)"
+
+
+def audit_unprocessed_tors(frame, today=None, cutoff_date=None, **_):
+    """Every TOR still in an open status, whatever its Creation Date (owner request, Dec 2026:
+    the former 'created before cutoff' rule, default 3 days, was removed).
+
+    ``cutoff_date`` is accepted and ignored so older callers / saved settings keep working.
+    Creation Date is optional: when present it gives 'Days Since Creation' (blank when the date is
+    blank or unreadable) and the oldest-first order; those rows are still flagged.
+    """
     today = today or date.today()
-    cutoff_date = cutoff_date or today - timedelta(days=3)
-    created = pd.to_datetime(frame["Creation Date"].map(clean_text), errors="coerce", dayfirst=True, format="mixed")
-    matched = frame["Status"].fillna("").map(_status_key).isin(_TOR_OPEN_KEYS) & (created.dt.date < cutoff_date)
+    matched = frame["Status"].fillna("").map(_status_key).isin(_TOR_OPEN_KEYS)
     result = frame.loc[matched].copy()
-    result.insert(0, "Audit Finding", f"Unprocessed TOR created before {cutoff_date.strftime('%d %b %Y')}")
-    if not result.empty:
-        result.insert(1, "Days Since Creation", (pd.Timestamp(today) - created.loc[matched].dt.normalize()).dt.days.values)
-        result["_sort"] = created.loc[matched].values
-        result = result.sort_values("_sort", kind="stable").drop(columns="_sort")
+    result.insert(0, "Audit Finding", TOR_FINDING)
+    notes = []
+    if "Creation Date" in frame:
+        raw = frame["Creation Date"].map(clean_text)
+        created = pd.to_datetime(raw, errors="coerce", dayfirst=True, format="mixed")
+        if not result.empty:
+            days = (pd.Timestamp(today) - created.loc[matched].dt.normalize()).dt.days
+            # object column: whole days, and an empty cell (not NaN / 10.0) when the date is unreadable
+            result.insert(1, "Days Since Creation", pd.Series([None if pd.isna(d) else int(d) for d in days],
+                                                              index=result.index, dtype=object))
+            result["_sort"] = created.loc[matched].values
+            result = result.sort_values("_sort", kind="stable", na_position="last").drop(columns="_sort")
+        undated = int((matched & created.isna()).sum())
+        if undated:
+            notes.append(f"{undated} flagged TOR(s) have a blank or unreadable Creation Date "
+                         "(Days Since Creation left blank; listed last).")
+    else:
+        notes.append("No Creation Date column: Days Since Creation not added; TORs listed in file order.")
     result = result.reset_index(drop=True)
-    result.attrs["cutoff_date"] = cutoff_date  # used for the Outlook draft wording
-    unparsed = int((created.isna() & frame["Creation Date"].map(clean_text).ne("")).sum())
-    if unparsed:
-        result.attrs["summary_messages"] = [f"{unparsed} row(s) had an unreadable Creation Date and were not evaluated."]
+    if notes:
+        result.attrs["summary_messages"] = notes
     return result
 
 

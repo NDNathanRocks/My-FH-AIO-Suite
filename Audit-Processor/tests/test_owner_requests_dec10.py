@@ -239,3 +239,24 @@ def test_run_notes_are_collapsed_after_a_run():
     assert notes and all(not e.proto.expanded for e in notes)
     labels = [b.label for b in at.get("download_button")]
     assert any(label.startswith("⬇ Managers") for label in labels)
+
+
+# ---- Stage 15: no creation-date cutoff for Unprocessed TORs ----
+
+def test_tor_created_today_is_flagged_and_old_cutoff_option_is_ignored():
+    from audit_suite.audits.rules import TOR_FINDING, audit_unprocessed_tors
+    frame = pd.DataFrame({"EE ID": ["1", "2", "3"], "Status": ["Submitted", "Approved", "En attente"],
+                          "Creation Date": ["09/12/2026", "01/12/2026", "01/12/2026"]})
+    result = audit_unprocessed_tors(frame, today=TODAY, cutoff_date=date(2026, 12, 6))  # old option: ignored
+    assert list(result["EE ID"]) == ["3", "1"]                    # oldest first; Approved never flagged
+    assert list(result["Days Since Creation"]) == [8, 0]
+    assert set(result["Audit Finding"]) == {TOR_FINDING}
+
+
+def test_tor_export_without_creation_date_still_runs():
+    header, rows = fx.TOR_DETAILS
+    i = header.index("Creation Date")
+    spec = ([h for h in header if h != "Creation Date"], [r[:i] + r[i + 1:] for r in rows])
+    result = process_audit(AUDITS["unprocessed_tors"], MemoryUpload("t.csv", fx.csv_bytes(*spec)))[0]
+    assert list(result["EE ID"]) == ["3001", "3002", "3004"] and "Days Since Creation" not in result
+    assert any("No Creation Date column" in n for n in result.attrs["summary_messages"])

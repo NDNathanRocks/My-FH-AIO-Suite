@@ -29,7 +29,8 @@ STEPS = {
         _EMAIL),
     "unprocessed_tors": (
         "Export Scheduling - Time Off Requests - Details (all home locations, current pay period).", _UPLOAD, _PC,
-        "Choose the cutoff date (default: 3 days ago). Requests created before it are flagged.",
+        "Every request still in an open status is flagged, however recently it was created (no date cutoff). "
+        "Days Since Creation is added and the oldest requests are listed first.",
         "Open statuses kept (English and French): Submitted, Pending, Suspended, Soumis, En attente, Suspendu. "
         "Refused, Refusé, Supprimé (deleted) and blank are ignored.",
         "Emails only: In Charge / Preceptorship rows and Pending / En attente TORs that start after today "

@@ -113,14 +113,10 @@ def email_details(frame, mode: str = "pc"):
 
 def email_body_for(audit, attachment_frame, source_frame=None) -> str:
     """Render the audit's template (``audits/email_templates.py``) to HTML."""
-    from datetime import date, timedelta
-
-    from .audits.email_templates import NEGATIVE_ACCRUAL_NON_CASCADING, days_phrase, to_html, tor_phrase
+    from .audits.email_templates import NEGATIVE_ACCRUAL_NON_CASCADING, to_html, tor_phrase
     text = audit.email_body_html or ""
-    if audit.key == "unprocessed_tors":
-        attrs = getattr(source_frame, "attrs", {}) or getattr(attachment_frame, "attrs", {}) or {}
-        cutoff = attrs.get("cutoff_date") or date.today() - timedelta(days=3)
-        text = text.format(tor_phrase=tor_phrase(len(attachment_frame)), days_phrase=days_phrase((date.today() - cutoff).days))
+    if audit.key == "unprocessed_tors":  # no creation-date cutoff any more, so no "more than N days" wording
+        text = text.format(tor_phrase=tor_phrase(len(attachment_frame)))
     if audit.key == "negative_accrual" and "Accrual Code" in attachment_frame and \
             attachment_frame["Accrual Code"].fillna("").astype(str).str.contains(r"\d", regex=True).any():
         closing = "Please reply with your findings once the review is complete."

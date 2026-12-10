@@ -37,10 +37,38 @@ def test_same_case_keys():
     assert set(g.run_all(ADAPTER)) == set(GOLDEN)
 
 
+# Intentional change (owner, Dec 2026, PLAN Stage 15): Unprocessed TORs no longer has a creation-date cutoff.
+# The legacy golden (cutoff 10 Oct 2026) flagged 3001 and 3004; now 3002 (Pending, created 20 Oct) is flagged
+# too, listed last (oldest first), and the finding text no longer names a date. Everything else must match.
+OLD_TOR_FINDING = "Unprocessed TOR created before 10 Oct 2026"
+NEW_TOR_ROW_ID = "3002"
+
+
+def _check_tor_without_cutoff(key, rows_got, rows_expected, id_index):
+    from audit_suite.audits.rules import TOR_FINDING
+    header = []
+    if rows_expected and rows_expected[0] and rows_expected[0][0] == "Audit Finding":  # sheet rows carry a header
+        header, rows_expected, rows_got = [rows_expected[0]], rows_expected[1:], rows_got[1:]
+    old = [[TOR_FINDING if v == OLD_TOR_FINDING else v for v in row] for row in rows_expected]
+    assert [r for r in rows_got if r[id_index] != NEW_TOR_ROW_ID] == old, key
+    assert [r[id_index] for r in rows_got][-1] == NEW_TOR_ROW_ID and len(rows_got) == len(old) + 1, key
+    return header
+
+
 def test_findings_identical_to_legacy():
     current = json.loads(g.dumps(g.run_all(ADAPTER)))
     for key, expected in GOLDEN.items():
         got = current[key]
+        if key.startswith("unprocessed_tors|") and "frame" in expected:
+            id_index = expected["frame"]["columns"].index("EE ID")
+            assert got["frame"]["columns"] == expected["frame"]["columns"], key
+            _check_tor_without_cutoff(key, got["frame"]["rows"], expected["frame"]["rows"], id_index)
+            if "sheet" in expected:
+                sheet_id = expected["sheet"]["rows"][0].index("EE ID")
+                assert got["sheet"]["rows"][0] == expected["sheet"]["rows"][0], key
+                _check_tor_without_cutoff(key, got["sheet"]["rows"], expected["sheet"]["rows"], sheet_id)
+                assert got["sheet"]["rows"][-1][1] == "14", key  # Days Since Creation: 3 Nov - 20 Oct
+            continue  # portfolio summary counts include the extra row; the row values are checked above
         if isinstance(expected, dict) and "sheet" in expected:
             assert expected["sheet"]["sheets"] == ["Audit Results", "Audit Summary"]
             assert got["sheet"]["sheets"] == ["Audit Results"], key  # intentional change

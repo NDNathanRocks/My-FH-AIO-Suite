@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import random
-from datetime import date, datetime, timedelta
+from datetime import datetime
 
 import streamlit as st
 
@@ -452,8 +452,8 @@ def _stage_two(selected, tool_selected):
                 except Exception as exc:
                     st.error(f"Could not inspect source columns: {exc}")
             if key == "unprocessed_tors":
-                options[key]["cutoff_date"] = st.date_input("Flag open TORs created before", date.today() - timedelta(days=3), key="tor_cutoff",
-                                                                 help="Open = Submitted, Pending, Suspended, Suspendu, Soumis or En attente.")
+                st.caption("Flags every TOR still Submitted, Pending, Suspended, Suspendu, Soumis or En attente "
+                           "(no creation-date cutoff).")
             with st.expander("Steps"):
                 for n, step in enumerate(audit.steps, 1):
                     st.write(f"{n}. {step}")

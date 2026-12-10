@@ -56,7 +56,7 @@ AUDITS: dict[str, AuditDefinition] = {a.key: a for a in (
         rules.audit_ot_swapped_lct),
     AuditDefinition(
         "unprocessed_tors", "Unprocessed TORs", "tor_details_cpp", "Scheduling - Time Off Requests - Details", KRONOS + "661", CPP,
-        ("EE ID", "Status", "Creation Date", "Time-off Request ID"), ("EE ID", "Status", "Creation Date"), "EE ID",
+        ("EE ID", "Status", "Creation Date", "Time-off Request ID"), ("EE ID", "Status"), "EE ID",  # Creation Date optional
         SUBJECTS["unprocessed_tors"], BODIES["unprocessed_tors"],
         STEPS["unprocessed_tors"],
         rules.audit_unprocessed_tors),

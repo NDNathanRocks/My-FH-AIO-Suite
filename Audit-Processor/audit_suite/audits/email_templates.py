@@ -50,10 +50,9 @@ Swapped shifts are not considered OT shifts and therefore should not have a swap
 Please review the identified entries and remove or correct any OT work rules or swapped LCTs that are not applicable and reply with your findings.""",
 
     # {tor_phrase} -> "603 Time Off Requests (TORs) that have" / "1 Time Off Request (TOR) that has"
-    # {days_phrase} -> "three (3) days"
     "unprocessed_tors": """Hello,
 
-We identified {tor_phrase} remained in Submitted/Pending status for more than {days_phrase} and have not yet been actioned.
+We identified {tor_phrase} remained in Submitted/Pending status and have not yet been actioned.
 
 As a reminder, TORs in a Submitted/Pending status require review and approval/processing as soon as possible to ensure accurate scheduling, payroll processing, and leave management.
 
@@ -105,7 +104,7 @@ SUMMARIES = {
                      "Please add the correct GRTW Work Rule and LCT.",
     "ot_swapped_lct": "Swapped shifts with an OT work rule or swapped LCT applied. Swapped shifts are not OT, so please "
                       "remove or correct any OT work rule or swapped LCT that does not apply.",
-    "unprocessed_tors": "Time Off Requests still Submitted/Pending past the cutoff. Please approve/process them, or follow "
+    "unprocessed_tors": "Time Off Requests still Submitted/Pending (not yet actioned). Please approve/process them, or follow "
                         "up with the employee if the request is no longer needed.",
     "casuals_loa": "Casual employee leave coded to an LOA 1##.1 pay code. Please change it to the matching casual .2 pay code.",
     "negative_accrual": "Employees with a negative accrual bank balance. Please confirm the pay codes used and correct the "
