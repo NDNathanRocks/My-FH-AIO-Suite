@@ -138,7 +138,9 @@ def read_head(upload: MemoryUpload, sheet: str | None = None, rows: int = HEAD_R
 
 
 def read_sheet_raw(upload: MemoryUpload, sheet: str | None = None) -> list[list[object]]:
-    """Every row of one sheet."""
+    """Every row of one sheet (refused up front if it would not fit in free memory)."""
+    from ..common.resources import ensure_can_read
+    ensure_can_read(upload, what=f"Reading all of {upload.name}")
     return list(iter_rows(upload, sheet))
 
 

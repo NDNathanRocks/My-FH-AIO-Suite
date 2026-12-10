@@ -10,6 +10,8 @@ MAX_UPLOAD_BYTES = 200 * 1024 * 1024  # audits + HR Data Toolbox, per file
 # File Fresh takes bigger exports so they can be trimmed before an audit/HR run.
 # .streamlit/config.toml server.maxUploadSize must be at least this (in MB).
 FILE_FRESH_MAX_UPLOAD_BYTES = 500 * 1024 * 1024
+# All files File Fresh holds at once in one browser session (each is kept in memory).
+FILE_FRESH_SESSION_MAX_BYTES = 1024 * 1024 * 1024
 UPLOAD_TYPES = ("csv", "xlsx", "xlsm", "xls")
 EMAIL_RE = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.IGNORECASE)
 

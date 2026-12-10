@@ -109,6 +109,8 @@ def sheets(file: Any) -> list[str]:
 
 
 def load(file: Any, sheet: str | None = None) -> pd.DataFrame:
+    from ..common.resources import ensure_can_read
+    ensure_can_read(file, full_run=True, what=f"Reading {_name(file)}")
     file.seek(0)
     try:
         if _suffix(file) == ".csv":

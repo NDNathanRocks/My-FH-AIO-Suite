@@ -14,11 +14,12 @@ import streamlit as st
 
 from ..common.excel import XLSX_MIME
 from ..common.files import InputFileError, MemoryUpload, validate_upload
+from ..common.resources import ensure_memory, heavy_job
 from ..config import FILE_FRESH_MAX_UPLOAD_BYTES, MAX_UPLOAD_BYTES
 from ..file_fresh.handoff import HR_SESSION_KEY
 from ..hr_toolbox import load, process, sheets
 from ..hr_toolbox.engine import cascade_ref, is_cascade, processing_order
-from .common import apply_styles, counts_row, hero
+from .common import apply_styles, counts_row, hero, screen_rows
 
 HR_TYPES = ("xlsx", "xlsm", "xls", "csv")
 MATCH_LABELS = {"Exact + standardized": "standardized", "Exact only": "exact", "Exact + standardized + soft contains": "soft"}
@@ -62,6 +63,43 @@ def _stream(uploaded):
     # A table handed over from File Fresh was already accepted there (500 MB limit).
     limit = FILE_FRESH_MAX_UPLOAD_BYTES if isinstance(uploaded, MemoryUpload) else MAX_UPLOAD_BYTES
     return validate_upload(uploaded.name, uploaded.getvalue(), allowed=HR_TYPES, max_bytes=limit).stream()
+
+
+def _run_memory(working, lookup_specs) -> int:
+    """Rough peak memory of an enrichment: copies of the working table plus key work per lookup."""
+    size = int(working.memory_usage(deep=True).sum())
+    return 4 * size + sum(2 * int(s["data"].memory_usage(deep=True).sum()) for s in lookup_specs)
+
+
+def _file_key(uploaded) -> str:
+    """Stable id of one uploaded file for this session (new upload = new id)."""
+    file_id = getattr(uploaded, "file_id", None)
+    return str(file_id) if file_id else f"mem:{id(uploaded)}:{len(uploaded.getvalue())}"
+
+
+def _open(uploaded, sheet_label: str, sheet_key: str):
+    """(sheet names, table) for an upload, read once per file + sheet and kept for this session.
+
+    Without this every click re-read every file (seconds per rerun on big files).
+    """
+    cache = st.session_state.setdefault("hr_frames", {})
+    key = _file_key(uploaded)
+    if (key, None) not in cache:
+        cache[(key, None)] = sheets(_stream(uploaded))
+    names = cache[(key, None)]
+    sheet = st.selectbox(sheet_label, names, key=sheet_key)
+    if (key, sheet) not in cache:
+        with st.spinner(f"Reading {uploaded.name}…"):
+            cache[(key, sheet)] = load(_stream(uploaded), sheet)
+    return names, cache[(key, sheet)]
+
+
+def _forget_other_files(uploads) -> None:
+    """Drop cached tables of files that are no longer uploaded (frees their memory)."""
+    keep = {_file_key(u) for u in uploads if u is not None}
+    cache = st.session_state.get("hr_frames", {})
+    for cached in [k for k in cache if k[0] not in keep]:
+        del cache[cached]
 
 
 def _capabilities():
@@ -119,9 +157,8 @@ def _default_lookup_column(working_label, ref, columns, key_index):
 def _lookup_config(index, uploaded, working_columns, cascade):
     with st.expander(f"{index + 1}. {uploaded.name}", expanded=True):
         try:
-            stream = _stream(uploaded)
-            sheet = st.selectbox("Worksheet", sheets(stream), key=f"hr_sheet_{index}")
-            frame = load(stream, sheet)
+            _, frame = _open(uploaded, "Worksheet", f"hr_sheet_{index}")
+            sheet = st.session_state.get(f"hr_sheet_{index}")
         except InputFileError as exc:
             st.error(str(exc))
             return None, None
@@ -223,10 +260,10 @@ def page():
     if not working_file or not lookup_files:
         st.info("Upload one working file and at least one lookup file to continue.")
         return
+    _forget_other_files([working_file, *lookup_files])
     try:
-        stream = _stream(working_file)
-        working_sheet = st.selectbox("Working-file worksheet", sheets(stream), key="hr_working_sheet")
-        working = load(stream, working_sheet)
+        _, working = _open(working_file, "Working-file worksheet", "hr_working_sheet")
+        working_sheet = st.session_state.get("hr_working_sheet")
     except Exception as exc:
         st.error(f"Could not open the working file: {exc}")
         return
@@ -285,8 +322,10 @@ def page():
 
             def progress(done, total, text):
                 bar.progress(min(done / max(total, 1), 1.0), text=text)
-            st.session_state["hr_result"] = process(working, lookup_specs, case_sensitive=case_sensitive, duplicate_policy=duplicate_policy,
-                                                    delimiter=delimiter, unique_only=unique_only, progress=progress)
+            with heavy_job("HR enrichment"):
+                ensure_memory(_run_memory(working, lookup_specs), "This enrichment")
+                st.session_state["hr_result"] = process(working, lookup_specs, case_sensitive=case_sensitive, duplicate_policy=duplicate_policy,
+                                                        delimiter=delimiter, unique_only=unique_only, progress=progress)
             bar.progress(1.0, text="Done")
         except Exception as exc:
             st.error(f"Enrichment failed; no workbook was produced. {exc}")
@@ -327,9 +366,9 @@ def _results(result):
         st.caption("First 200 rows with each file's match result (Exact, Standardized, Soft match, Not found).")
         display_frame(result.enriched.head(200))
     with t_unmatched:
-        display_frame(result.unmatched)
+        display_frame(screen_rows(result.unmatched, "unmatched rows"))
     with t_dupes:
         if len(result.duplicates):
-            display_frame(result.duplicates)
+            display_frame(screen_rows(result.duplicates, "duplicate rows"))
         else:
             st.caption("No duplicate lookup identifiers.")

@@ -16,9 +16,10 @@ import streamlit as st
 from openpyxl.utils import get_column_letter
 
 from ..audits.registry import AUDITS
-from ..common.excel import XLSX_MIME
+from ..common.excel import EXCEL_MAX_ROWS, XLSX_MIME
 from ..common.files import InputFileError, MemoryUpload, validate_upload
-from ..config import FILE_FRESH_MAX_UPLOAD_BYTES
+from ..common.resources import GB, estimate_read_bytes, headroom, heavy_job
+from ..config import FILE_FRESH_MAX_UPLOAD_BYTES, FILE_FRESH_SESSION_MAX_BYTES
 from ..file_fresh import cleaning, combine, export, handoff, table
 from .common import apply_styles, clear_uploaded_data, hero
 
@@ -33,7 +34,7 @@ PREVIEW_ROWS = 200
 BIG_FILE_ROWS = 100_000
 READY, REVIEW, DONE = "Ready", "Needs Review", "Completed"
 STATE_KEYS = ("ff_stage", "ff_uploads", "ff_files", "ff_recipe", "ff_gen", "ff_recipe_id", "ff_setup_file",
-              "ff_handoff_hr", "ff_pending_order", "ff_col_search")
+              "ff_handoff_hr", "ff_pending_order", "ff_col_search", "ff_file_ids")
 STATE_PREFIXES = ("ff_hdr_", "ff_pick_", "ff_cols_", "ff_sheet_", "ff_keep_", "ff_rf_", "ff_sort_", "ff_move_", "ff_rn_")
 
 
@@ -42,6 +43,8 @@ def clear_file_fresh_data() -> None:
     for key in list(st.session_state):
         if key in STATE_KEYS or str(key).startswith(STATE_PREFIXES):
             st.session_state.pop(key, None)
+    # A new key empties the upload box too; otherwise its files would be taken in again on the next click.
+    st.session_state["ff_upload_gen"] = st.session_state.get("ff_upload_gen", 0) + 1
     _full_clean.cache_clear()
 
 
@@ -71,10 +74,65 @@ def _preview(digest: str, sheet: str | None, header_row: int, recipe_json: str, 
     return original, out, report, cleaning.suggestions(original), cleaning.suggestions(left)
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=1)
 def _full_clean(upload: MemoryUpload, sheet: str | None, header_row: int, recipe_json: str):
-    """Whole file, cleaned. Plain LRU (not st.cache_data) so download callbacks can use it off-thread."""
-    return cleaning.apply_recipe(table.read_table(upload, sheet, header_row), cleaning.Recipe.from_json(recipe_json))
+    """Whole file, cleaned. Plain LRU (not st.cache_data) so download callbacks can use it off-thread.
+
+    Keeps only the latest full table (one big table in memory at a time), and runs as the
+    app's one heavy job so two tabs never read two big files at once.
+    """
+    with heavy_job(f"Cleaning {upload.name}"):
+        return cleaning.apply_recipe(table.read_table(upload, sheet, header_row), cleaning.Recipe.from_json(recipe_json))
+
+
+# ---- downloads built on click: one heavy job at a time, refusals explained on the page ----
+
+_REFUSALS: dict[str, str] = {}  # browser session id -> why its last download was refused
+
+
+def _session_id() -> str:
+    from streamlit.runtime.scriptrunner import get_script_run_ctx
+    ctx = get_script_run_ctx()
+    return ctx.session_id if ctx else ""
+
+
+def _guarded(what: str, build):
+    """Download data built as the app's one heavy job (read + clean + write, then memory freed).
+
+    A refused or failed build makes the browser say "Failed to generate file"; the reason is
+    kept and shown on the page (``_show_refusal``) so the user knows what to change.
+    """
+    session = _session_id()
+
+    def run():
+        try:
+            with heavy_job(what):
+                return build()
+        except (InputFileError, ValueError) as exc:
+            _REFUSALS[session] = f"{what} stopped: {exc}"
+            raise
+        except MemoryError:
+            _REFUSALS[session] = f"{what} ran out of memory. Nothing was saved; make the file smaller in File Fresh and try again."
+            raise
+    return run
+
+
+def _show_refusal() -> None:
+    message = _REFUSALS.pop(_session_id(), None)
+    if message:
+        st.error(message)
+
+
+def _memory_hint(name: str) -> None:
+    """Warn before a full-file job that probably will not fit in free memory right now."""
+    try:
+        needed = estimate_read_bytes(name, _uploads()[name].data)
+    except InputFileError:
+        return
+    fits, usable = headroom(needed)
+    if not fits:
+        st.warning(f"{name} needs about {needed / GB:.1f} GB to process and about {usable / GB:.1f} GB can be used right now. "
+                   "Close other programs first, or keep fewer columns / add row filters.")
 
 
 # ---- state helpers ----
@@ -186,11 +244,11 @@ def _nav(stage: int, can_next: bool = True, next_label: str = "Next →") -> Non
 # ---- stage 1: upload (+ quick Excel → CSV) ----
 
 def _converter(upload: MemoryUpload, sheet: str | None):
-    return lambda: export.convert_to_csv(upload, sheet)
+    return _guarded(f"Converting {upload.name}", lambda: export.convert_to_csv(upload, sheet))
 
 
 def _zip_converter(jobs: list[tuple[str, MemoryUpload, str | None]]):
-    return lambda: export.zip_files({out: export.convert_to_csv(up, sh) for out, up, sh in jobs})
+    return _guarded("Converting files to CSV", lambda: export.zip_files({out: export.convert_to_csv(up, sh) for out, up, sh in jobs}))
 
 
 def _quick_convert(names: list[str]) -> None:
@@ -222,17 +280,29 @@ def _size_kwargs(limit_mb: int) -> dict:
 def _stage_upload() -> None:
     limit_mb = FILE_FRESH_MAX_UPLOAD_BYTES // (1024 * 1024)
     uploaded = st.file_uploader(f"Drop one or more Excel / CSV files (up to {limit_mb} MB each)", type=list(UPLOAD_TYPES),
-                                accept_multiple_files=True, key="ff_uploader", **_size_kwargs(limit_mb))
+                                accept_multiple_files=True, key=f"ff_uploader_{st.session_state.get('ff_upload_gen', 0)}",
+                                **_size_kwargs(limit_mb))
+    seen = st.session_state.setdefault("ff_file_ids", set())
     for item in uploaded or []:
+        if getattr(item, "file_id", None) in seen:
+            continue  # already taken in: no new copy of a big file on every click
         try:
             upload = validate_upload(item.name, item.getvalue(), max_bytes=FILE_FRESH_MAX_UPLOAD_BYTES)
         except InputFileError as exc:
             st.error(str(exc))
             continue
         existing = _uploads().get(upload.name)
+        held = sum(len(u.data) for n, u in _uploads().items() if n != upload.name)
+        if held + len(upload.data) > FILE_FRESH_SESSION_MAX_BYTES:
+            st.error(f"{upload.name}: File Fresh already holds {held / 1_048_576:,.0f} MB of files; together they would pass "
+                     f"the {FILE_FRESH_SESSION_MAX_BYTES // 1_048_576:,} MB working limit that keeps this PC responsive. "
+                     "Export or send the files you have finished, then click Remove all files.")
+            continue
         if existing is None or existing.data != upload.data:
             _uploads()[upload.name] = upload
             _files()[upload.name] = {"sheet": None, "confirmed": False, "completed": False}
+        if getattr(item, "file_id", None):
+            seen.add(item.file_id)
     if not _uploads():
         st.info("Upload a file to find its table, pick columns, tidy it up and export it. Big files are fine: "
                 "the steps work on a preview of the first rows and the full file is processed when you download.")
@@ -251,6 +321,7 @@ def _stage_upload() -> None:
             _files().pop(name, None)
     if rows:
         _show(pd.DataFrame(rows))
+    _show_refusal()
     _quick_convert(list(_uploads()))
     if st.button("Remove all files"):
         clear_file_fresh_data()
@@ -654,20 +725,23 @@ def _mark_completed(names: list[str]) -> None:
             _files()[name]["completed"] = True
 
 
+
+
 def _file_bytes(job, fmt: str):
-    return lambda: export.render(_full_clean(*job)[0], fmt)
+    return _guarded(f"Exporting {job[0].name}", lambda: export.render(_full_clean(*job)[0], fmt))
 
 
 def _zip_bytes(jobs: dict[str, tuple], fmt: str):
-    return lambda: export.zip_files({out: export.render(_full_clean(*job)[0], fmt) for out, job in jobs.items()})
+    return _guarded("Exporting the files", lambda: export.zip_files({out: export.render(_full_clean(*job)[0], fmt) for out, job in jobs.items()}))
 
 
 def _combined_frame(jobs: dict[str, tuple], add_source: bool) -> pd.DataFrame:
-    return combine.combine({name: _full_clean(*job)[0] for name, job in jobs.items()}, add_source=add_source)
+    with heavy_job("Combining the files"):
+        return combine.combine({name: _full_clean(*job)[0] for name, job in jobs.items()}, add_source=add_source)
 
 
 def _combined_bytes(jobs: dict[str, tuple], add_source: bool, fmt: str):
-    return lambda: export.render(_combined_frame(jobs, add_source), fmt)
+    return _guarded("Exporting the combined file", lambda: export.render(_combined_frame(jobs, add_source), fmt))
 
 
 def _hand_to_audits(target: handoff.AuditTarget, name: str, frame: pd.DataFrame, source_names: list[str],
@@ -685,6 +759,7 @@ def _hand_to_audits(target: handoff.AuditTarget, name: str, frame: pd.DataFrame,
 
 
 def _stage_export() -> None:
+    _show_refusal()
     names = list(_uploads())
     big = any((_rows_of(n) or 0) > BIG_FILE_ROWS for n in names)
     fmt = st.radio("Format", ["csv", "xlsx"] if big else ["xlsx", "csv"], horizontal=True,
@@ -709,6 +784,9 @@ def _stage_export() -> None:
         b.caption(f"{_status(name)} · {size} · {len(cleaned.columns)} column(s)" + (f" · missing: {', '.join(report.missing_columns)}" if report.missing_columns else ""))
         c.download_button("Download", _file_bytes(jobs[name], fmt), out_name, mime, key=f"ff_dl_{name}",
                           on_click=_mark_completed, args=([name],), width="stretch")
+        _memory_hint(name)
+        if fmt == "xlsx" and (_rows_of(name) or 0) > EXCEL_MAX_ROWS:
+            st.warning(f"{name} has more rows than one Excel sheet holds ({EXCEL_MAX_ROWS - 1:,}). Choose CSV, or add row filters.")
     if len(jobs) > 1:
         st.download_button("Download all (ZIP)", _zip_bytes({export.fresh_name(n, fmt): j for n, j in jobs.items()}, fmt),
                            "File Fresh - cleaned files.zip", "application/zip", on_click=_mark_completed, args=(list(jobs),), type="primary")
@@ -736,15 +814,18 @@ def _stage_export() -> None:
         text_source = all(n.lower().endswith(".csv") for n in source_names)
         if st.button("Send and open", type="primary"):
             try:
-                with st.spinner("Cleaning the full file…"):
+                with heavy_job("Sending the cleaned table"), st.spinner("Cleaning the full file…"):
                     frame = _combined_frame(jobs, add_source) if source == "Combined" else _full_clean(*jobs[source])[0]
-                if choice.startswith("HR Data Toolbox"):
-                    handoff.to_hr_working_file(st.session_state, send_name, frame)
-                    _mark_completed(source_names)
-                    st.switch_page(st.session_state["_pages"]["hr"])
-                else:
-                    _hand_to_audits(next(t for t in targets if t.label == choice), send_name, frame, source_names, text_source)
-                    st.switch_page(st.session_state["_pages"]["audits"])
+                    if choice.startswith("HR Data Toolbox"):
+                        handoff.to_hr_working_file(st.session_state, send_name, frame)
+                        _mark_completed(source_names)
+                        page_key = "hr"
+                    else:
+                        _hand_to_audits(next(t for t in targets if t.label == choice), send_name, frame, source_names, text_source)
+                        page_key = "audits"
+                    del frame
+                    _full_clean.cache_clear()  # the other tool now holds its own copy; free this one
+                st.switch_page(st.session_state["_pages"][page_key])
             except (InputFileError, ValueError) as exc:
                 st.error(str(exc))
         st.caption("The cleaned table is passed in memory; nothing is written to disk. "

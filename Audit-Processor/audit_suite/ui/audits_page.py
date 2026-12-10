@@ -18,7 +18,8 @@ from ..config import (DATE_COLUMN_ALIASES, EMPLOYEE_DETAILS_URL, EMPLOYEE_ID_ALI
 from ..outlook_drafts import (RECIPIENT_MODES, audit_email, combined_email, create_combined_draft,
                               create_leave_employee_draft, create_outlook_draft, leave_employee_email)
 from ..common.files import InputFileError, prepare_upload, validate_upload
-from .common import (apply_styles, cached_upload, clear_uploaded_data, counts_row, finder_settings_panel, hero,
+from ..common.resources import ResourceLimitError, heavy_job
+from .common import (apply_styles, screen_rows, cached_upload, clear_uploaded_data, counts_row, finder_settings_panel, hero,
                      schedule_audit_table, supervisor_table, upload_widget)
 
 STATUS_ICON = {"success": "✅", "warning": "⚠️", "failed": "❌"}
@@ -185,7 +186,7 @@ def _result_card(run):
     if len(result):
         if audit is not None and audit.key == "leave_cascade":
             _leave_email_tools(audit, result)
-        st.dataframe(visible_columns(result), width="stretch", hide_index=True, height=330)
+        st.dataframe(visible_columns(screen_rows(result, "findings")), width="stretch", hide_index=True, height=330)
     else:
         st.success("No findings matched the audit rules.")
 
@@ -625,7 +626,10 @@ def _stage_three():
         try:
             st.session_state.pop("audit_results", None)
             st.session_state["audit_results_at"] = datetime.now()
-            st.session_state["audit_results"] = _run_queue(config)
+            with heavy_job("Running the audits"):
+                st.session_state["audit_results"] = _run_queue(config)
+        except ResourceLimitError as exc:
+            st.error(str(exc))
         finally:
             st.session_state["audit_running"] = False
     render_results(st.session_state.get("audit_results", []))

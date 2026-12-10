@@ -78,6 +78,8 @@ def validate_upload(name: str, data: bytes, allowed=UPLOAD_TYPES, max_bytes: int
             hint = (f" Open File Fresh (takes files up to {FILE_FRESH_MAX_UPLOAD_BYTES // (1024 * 1024)} MB), keep only the "
                     "columns/rows you need, then use 'Continue in another tool' to send the smaller table here.")
         raise InputFileError(f"{safe_name}: exceeds the {max_bytes // (1024 * 1024)} MB limit.{hint}")
+    from .resources import check_workbook_archive
+    check_workbook_archive(safe_name, data)  # reads only the ZIP directory: refuses ZIP bombs up front
     return MemoryUpload(safe_name, bytes(data))
 
 
@@ -106,6 +108,8 @@ def read_raw(uploaded_file) -> list[list[object]]:
     suffix = Path(name).suffix.lower()
     if not data:
         raise InputFileError(f"{name}: the file is empty.")
+    from .resources import ensure_can_read
+    ensure_can_read(uploaded_file, full_run=True)  # refuse before parsing if the run would not fit in memory
     if suffix == ".csv":
         last_error = None
         for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin1"):

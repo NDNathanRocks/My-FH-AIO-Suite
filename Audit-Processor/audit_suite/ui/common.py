@@ -35,10 +35,31 @@ def hero(title: str, subtitle: str):
     st.markdown(f'<div class="hero"><div class="hero-title">{title}</div><div class="hero-sub">{subtitle}</div></div>', unsafe_allow_html=True)
 
 
+# ---- On-screen tables ----
+
+SCREEN_ROWS = 20_000  # rows sent to the browser per table; the downloads always hold every row
+
+
+def screen_rows(frame, label: str = "rows"):
+    """The first SCREEN_ROWS rows of ``frame``, with a caption when it was cut.
+
+    A grid of hundreds of thousands of rows can pass Streamlit's 200 MB message limit or
+    freeze the browser tab; nobody reviews that many rows on screen.
+    """
+    if len(frame) <= SCREEN_ROWS:
+        return frame
+    st.caption(f"Showing the first {SCREEN_ROWS:,} of {len(frame):,} {label}. The download has all of them.")
+    return frame.head(SCREEN_ROWS)
+
+
 # ---- In-memory upload cache (never written to disk) ----
 
 def cache_upload(cache_key: str, uploaded_file) -> MemoryUpload | None:
     cache = st.session_state.setdefault("upload_cache", {})
+    seen = st.session_state.setdefault("upload_file_ids", {})
+    file_id = getattr(uploaded_file, "file_id", None)
+    if uploaded_file is not None and file_id and seen.get(cache_key) == file_id and cache.get(cache_key) is not None:
+        return cache[cache_key]  # same file still in the box: no new copy of its bytes on every click
     if uploaded_file is not None:
         upload = validate_upload(uploaded_file.name, uploaded_file.getvalue())
         current = cache.get(cache_key)
@@ -46,6 +67,8 @@ def cache_upload(cache_key: str, uploaded_file) -> MemoryUpload | None:
         if not (isinstance(current, MemoryUpload) and current == upload):
             with st.spinner(f"Converting {upload.name} for fast processing…") if upload.is_excel() else contextlib.nullcontext():
                 cache[cache_key] = prepare_upload(upload)
+        if file_id:
+            seen[cache_key] = file_id
     return cache.get(cache_key)
 
 
@@ -60,7 +83,8 @@ def clear_uploaded_data(include_file_fresh: bool = False) -> None:
     File Fresh work is kept unless ``include_file_fresh`` (it hands data to the audits,
     and the audits page clears its own uploads when the selection changes).
     """
-    for key in ("upload_cache", "upload_origin", "auto_manual_pick", "run_config", "audit_results", "employee_details_data", "hr_result"):
+    for key in ("upload_cache", "upload_origin", "auto_manual_pick", "run_config", "audit_results", "employee_details_data", "hr_result", "hr_frames",
+                "upload_file_ids"):
         st.session_state.pop(key, None)
     if include_file_fresh:
         from .file_fresh_page import clear_file_fresh_data
