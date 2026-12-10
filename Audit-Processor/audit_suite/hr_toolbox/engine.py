@@ -24,7 +24,7 @@ MATCH_MODE_LABELS = {"exact": "Exact only", "standardized": "Exact + standardize
 
 @dataclass
 class Result:
-    enriched: pd.DataFrame
+    enriched: pd.DataFrame          # working rows + added columns + per-file Match Status + Lookup Status (page view)
     unmatched: pd.DataFrame
     duplicates: pd.DataFrame
     summary: pd.DataFrame
@@ -35,6 +35,52 @@ class Result:
     file_results: pd.DataFrame
     soft_matches: int = 0
     blank_key_rows: int = 0
+    status_columns: tuple[str, ...] = ()   # match-information columns (page + report only, never in ``output``)
+    cascade_multi_value_rows: int = 0      # cascade keys holding several values (from a duplicate match upstream)
+
+    @property
+    def clean(self) -> pd.DataFrame:
+        """What the download holds: the original columns plus the added columns, nothing else."""
+        return self.enriched.drop(columns=list(self.status_columns), errors="ignore")
+
+    def report_bytes(self) -> bytes:
+        """Separate match report: per-row match status, unmatched, duplicates, summary, per-file results."""
+        return styled_sheets_bytes({"Match Detail": self.enriched, "Unmatched Records": self.unmatched,
+                                    "Duplicate Lookup Keys": self.duplicates, "Run Summary": self.summary,
+                                    "Lookup File Results": self.file_results})
+
+
+def cascade_ref(lookup_index: int, output: str) -> dict:
+    """Working identifier that is a column added by another lookup (0-based index, its output name)."""
+    return {"lookup": int(lookup_index), "output": str(output)}
+
+
+def is_cascade(key) -> bool:
+    return isinstance(key, dict) and "lookup" in key and "output" in key
+
+
+def processing_order(lookups: list[dict[str, Any]]) -> list[int]:
+    """Lookups ordered so each runs after the lookups its cascade identifiers come from.
+
+    Stable: with no cascade the upload order is kept. Raises ValueError on a circular chain
+    or a reference to a lookup that does not exist.
+    """
+    deps = {}
+    for i, spec in enumerate(lookups):
+        refs = {k["lookup"] for k in spec.get("input_keys", []) if is_cascade(k)}
+        bad = [r for r in refs if not 0 <= r < len(lookups) or r == i]
+        if bad:
+            raise ValueError(f"{spec.get('name', f'Lookup {i + 1}')}: a cascade identifier must come from another lookup file.")
+        deps[i] = refs
+    order, done = [], set()
+    while len(order) < len(lookups):
+        ready = [i for i in range(len(lookups)) if i not in done and deps[i] <= done]
+        if not ready:
+            names = ", ".join(lookups[i].get("name", f"Lookup {i + 1}") for i in range(len(lookups)) if i not in done)
+            raise ValueError(f"Circular cascade: {names} each wait for one another. Remove one of the links.")
+        order.append(ready[0])
+        done.add(ready[0])
+    return order
 
 
 def _name(file: Any) -> str:
@@ -176,10 +222,17 @@ def validate_spec(spec: dict, source: str, right: pd.DataFrame) -> None:
 def process(left: pd.DataFrame, lookups: list[dict[str, Any]], *, case_sensitive: bool = False,
             duplicate_policy: str = "list", delimiter: str = ", ", unique_only: bool = True,
             include_reports: bool = False, progress=None) -> Result:
+    """``include_reports`` is accepted for old profiles and ignored: the download is always the clean
+    table and the match report is ``Result.report_bytes()``."""
     if not lookups:
         raise ValueError("Add at least one lookup file.")
+    order = processing_order(lookups)
 
     enriched = left.copy()
+    status_columns: list[str] = []
+    added: dict[tuple[int, str], str] = {}        # (lookup index, preferred output) -> actual column
+    multi_value: dict[str, pd.Series] = {}        # actual column -> rows where several values were joined
+    cascade_multi_total = 0
     overall_match = pd.Series(False, index=enriched.index)
     all_duplicates: list[pd.DataFrame] = []
     run_rows: list[dict[str, Any]] = []
@@ -188,14 +241,28 @@ def process(left: pd.DataFrame, lookups: list[dict[str, Any]], *, case_sensitive
     soft_total = 0
     blank_total = 0
 
-    for number, spec in enumerate(lookups, 1):
+    for number, lookup_index in enumerate(order, 1):
+        spec = lookups[lookup_index]
         right = spec["data"].copy()
-        source = spec.get("name", f"Lookup {number}")
-        input_keys, lookup_keys = list(spec["input_keys"]), list(spec["keys"])
+        source = spec.get("name", f"Lookup {lookup_index + 1}")
+        input_keys, cascade_labels = [], []
+        for key in spec["input_keys"]:
+            if is_cascade(key):
+                actual = added.get((key["lookup"], key["output"]))
+                if actual is None:
+                    origin = lookups[key["lookup"]].get("name", f"Lookup {key['lookup'] + 1}")
+                    raise ValueError(f"{source}: cascade identifier '{key['output']}' is not added by {origin}. "
+                                     "Add that field there or choose another identifier.")
+                input_keys.append(actual)
+                cascade_labels.append(f"{actual} (from {lookups[key['lookup']].get('name', key['lookup'] + 1)})")
+            else:
+                input_keys.append(key)
+        lookup_keys = list(spec["keys"])
         fields = list(spec["fields"])
         match_mode = spec.get("match_mode", "standardized")
         status_column = _safe_name(f"Match Status - {source}", used)
         used.add(status_column)
+        status_columns.append(status_column)
         all_working_keys.extend(c for c in input_keys if c not in all_working_keys)
         validate_spec({"input_keys": input_keys, "keys": lookup_keys, "fields": fields}, source, right)
         if progress:
@@ -242,6 +309,9 @@ def process(left: pd.DataFrame, lookups: list[dict[str, Any]], *, case_sensitive
             selections.append(rows)
             methods.append(method)
         methods_s = pd.Series(methods, index=enriched.index, dtype="string")
+        cascade_cols = [c for c in input_keys if c in multi_value]
+        cascade_multi = int(pd.concat([multi_value[c] for c in cascade_cols], axis=1).any(axis=1).sum()) if cascade_cols else 0
+        cascade_multi_total += cascade_multi
         file_hits = methods_s.ne("Not found")
         overall_match |= file_hits
         enriched[status_column] = methods_s
@@ -254,19 +324,26 @@ def process(left: pd.DataFrame, lookups: list[dict[str, Any]], *, case_sensitive
             action = field.get("conflict", "separate")
             column_values = right[src]
             cache: dict = {}
-            incoming_values = []
+            incoming_values, several = [], []
             for rows in selections:
                 if rows is None:
                     incoming_values.append(pd.NA)
+                    several.append(False)
                     continue
                 if rows not in cache:
-                    cache[rows] = _pick(column_values.loc[list(rows)].tolist(), duplicate_policy, delimiter, unique_only)
-                incoming_values.append(cache[rows])
+                    values = column_values.loc[list(rows)].tolist()
+                    distinct = {str(v).strip() for v in values if not pd.isna(v) and str(v).strip()}
+                    cache[rows] = (_pick(values, duplicate_policy, delimiter, unique_only),
+                                   duplicate_policy == "list" and len(distinct) > 1)
+                incoming_values.append(cache[rows][0])
+                several.append(cache[rows][1])
             incoming = pd.Series(incoming_values, index=enriched.index, dtype="object")
+            several_s = pd.Series(several, index=enriched.index)
 
             if preferred in enriched.columns and action == "first_nonblank":
                 current = enriched[preferred]
                 enriched[preferred] = current.where(current.notna() & current.astype("string").str.strip().ne(""), incoming)
+                actual_output = preferred
             elif preferred in enriched.columns and action == "combine":
                 def combine_pair(a, b):
                     vals = [v for v in (a, b) if not pd.isna(v) and str(v).strip()]
@@ -274,14 +351,20 @@ def process(left: pd.DataFrame, lookups: list[dict[str, Any]], *, case_sensitive
                         vals = list(dict.fromkeys(str(v) for v in vals))
                     return delimiter.join(map(str, vals)) if vals else pd.NA
                 enriched[preferred] = [combine_pair(a, b) for a, b in zip(enriched[preferred], incoming)]
+                actual_output = preferred
             else:
                 output = _safe_name(preferred, used)
                 enriched[output] = incoming
                 used.add(output)
+                actual_output = output
+            added[(lookup_index, preferred)] = actual_output
+            multi_value[actual_output] = several_s | multi_value.get(actual_output, pd.Series(False, index=enriched.index))
 
         run_rows.append({
             "Lookup File": source,
             "Working Identifier(s)": " + ".join(input_keys),
+            "Cascade From": "; ".join(cascade_labels),
+            "Cascade Keys With Several Values": cascade_multi,
             "Lookup Identifier(s)": " + ".join(lookup_keys),
             "Match Mode": MATCH_MODE_LABELS.get(match_mode, match_mode),
             "Rows": len(right),
@@ -296,7 +379,8 @@ def process(left: pd.DataFrame, lookups: list[dict[str, Any]], *, case_sensitive
 
     if progress:
         progress(len(lookups), len(lookups), "Writing workbook")
-    enriched["Lookup Status"] = overall_match.map({True: "Matched at least one lookup", False: "Not found in any lookup"})
+    status_columns.append(_safe_name("Lookup Status", used))
+    enriched[status_columns[-1]] = overall_match.map({True: "Matched at least one lookup", False: "Not found in any lookup"})
     unmatched = enriched.loc[~overall_match, all_working_keys].copy()
     unmatched.insert(0, "Source Row", unmatched.index + 2)
     unmatched["Reason"] = "No matching identifier in any configured lookup"
@@ -310,11 +394,12 @@ def process(left: pd.DataFrame, lookups: list[dict[str, Any]], *, case_sensitive
         "Value": [len(enriched), matched, missing, f"{matched / len(enriched):.1%}" if len(enriched) else "0.0%", duplicate_total, len(lookups)],
     })
 
-    sheets_out = {"Enriched Data": enriched}
-    if include_reports:
-        sheets_out.update({"Unmatched Records": unmatched, "Duplicate Lookup Keys": duplicates_df,
-                           "Run Summary": summary, "Lookup File Results": file_results})
-    output = styled_sheets_bytes(sheets_out)
     if len(enriched) != len(left):  # defensive: enrichment must never add or drop rows
         raise RuntimeError("Row count changed during enrichment; output withheld.")
-    return Result(enriched, unmatched, duplicates_df, summary, output, matched, missing, duplicate_total, file_results, soft_total, blank_total)
+    # The download: original columns + added columns only (match information stays on the page / report).
+    clean = enriched.drop(columns=status_columns)
+    if list(clean.columns[:len(left.columns)]) != list(left.columns):
+        raise RuntimeError("Original columns changed during enrichment; output withheld.")
+    output = styled_sheets_bytes({"Enriched Data": clean})
+    return Result(enriched, unmatched, duplicates_df, summary, output, matched, missing, duplicate_total, file_results,
+                  soft_total, blank_total, tuple(status_columns), cascade_multi_total)

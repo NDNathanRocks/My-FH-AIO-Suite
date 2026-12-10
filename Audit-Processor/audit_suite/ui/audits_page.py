@@ -128,10 +128,11 @@ def render_results(runs):
     zip_col.download_button(
         f"⬇ Download all audits ({sum(r.status != 'failed' for r in runs)} Excel files + run report, ZIP)",
         lambda: all_results_zip(runs, generated_at), f"MySchedule Pro Audits {generated_at:%Y-%m-%d %H%M}.zip",
-        "application/zip", key="download_all_audits", type="primary", width="stretch",
+        "application/zip", key="download_all_audits", type="primary", width="stretch", on_click="ignore",
         disabled=not any(r.status != "failed" for r in runs))
     report_col.download_button("Download run report (CSV)", lambda: run_report_csv(runs, generated_at),
-                               report_filename(generated_at), "text/csv", key="download_run_report", width="stretch")
+                               report_filename(generated_at), "text/csv", key="download_run_report", width="stretch",
+                               on_click="ignore")  # no rerun, so the other on-demand download stays valid
     st.radio("Send audit emails to", list(RECIPIENT_MODES), format_func=RECIPIENT_MODES.get, horizontal=True,
              key="email_recipient_mode",
              help="Portfolio contacts: To = Portfolio Emails. Coordinators and Leaders: To = the rows' coordinators, "

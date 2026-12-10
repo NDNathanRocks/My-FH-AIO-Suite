@@ -70,7 +70,9 @@ def test_unicode_values_round_trip():
     lk = pd.DataFrame({"EEID": ["1"], "Name": ["Zoë Łukasz 漢字"]})
     res = engine.process(pd.DataFrame({"EEID": ["1"]}), spec(lk))
     ws = openpyxl.load_workbook(io.BytesIO(res.output))["Enriched Data"]
-    assert ws["C2"].value == "Zoë Łukasz 漢字"
+    # The download holds only the original + added columns (no Match Status), so Name is column B.
+    assert [c.value for c in ws[1]] == ["EEID", "Name"]
+    assert ws["B2"].value == "Zoë Łukasz 漢字"
 
 
 def test_large_file_performance():
