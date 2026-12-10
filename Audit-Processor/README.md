@@ -72,6 +72,22 @@ Available for every audit once PC Portfolio details are added (the CTO/OTO/STO c
 - Each audit runs in isolation: a failing audit is reported as failed and the others still finish. Per tool: rows read, findings, blank rows skipped; overall: succeeded / with warnings / failed.
 - Run buttons are disabled while a run is in progress.
 
+## Big files: limits and safety barriers
+
+The app runs on one PC, so every step that reads a whole file, or builds a big result, is protected so it cannot exhaust memory and freeze or crash Windows (`audit_suite/common/resources.py`):
+
+| Barrier | Where | What the user sees |
+|---|---|---|
+| Upload size: 200 MB per file for audits / HR, 500 MB in File Fresh; File Fresh holds at most 1 GB of files per browser session | every upload box | message pointing to File Fresh / asking to remove finished files |
+| **Memory check before every full read** (estimate: CSV ~10× its size to read, ~16× for an audit/enrichment run; Excel ~3× its unpacked sheet XML) against free memory minus a reserve (1 GB or 10 % of RAM, whichever is more) | audit reads, File Fresh full clean / export / hand-off, HR file loading and HR run, audit workbook building | "needs about X GB, only Y GB can be used safely… Nothing was changed" with what to do; the job never starts half-way |
+| Excel archive check (refuses workbooks that unpack to > 3 GB or > 200× their size: damaged or "ZIP bomb" files) | every upload, before any parser runs | "the file may be damaged; export it again" |
+| **One heavy job at a time** (audit run, File Fresh full clean / conversion / export / hand-off, HR run). A second tab or person waits up to 90 s, then gets a "busy, try again" message. Memory is released after each job. | whole app process | spinner, then a message if still busy |
+| Excel row limit (1,048,575 data rows) checked before writing | all Excel outputs | "use CSV or filter the rows first" (File Fresh warns before you click) |
+| Big plain workbooks (> 200,000 cells: File Fresh Excel export, HR download) are **streamed** row by row: same look, memory stays flat whatever the size | Excel writing | nothing (faster) |
+| Only one full File Fresh table kept in memory, freed after a hand-off; HR tables read once per file and sheet and kept only while the file is uploaded; uploads are not re-copied on every click | caches | nothing (faster) |
+
+A refused File Fresh download shows "Failed to generate file" in the browser; the reason appears on the page at the next click. If free memory cannot be read (very unusual), the checks step aside rather than block work. Measured on a 600k-row, 226 MB TOR CSV (4-core, 16 GB Linux test machine): File Fresh read 7 s, clean + filter 2 s, hand-off 0.3 s; an audit on 100k rows 12 s (was 36 s: per-cell style objects in the audit workbook are now built once and reused, the workbook is identical).
+
 ## Temporary data policy
 
 Uploads stay in the browser session's memory and are never written to disk. Parsed reference tables are cached in memory for ≤1 hour. Outlook attachments are written to `%TEMP%\AuditPrepper`, deleted once Outlook saves the draft; anything older than 24 h there is purged on next use. **Clear all uploaded data now** (Home) empties everything immediately. Streamlit usage telemetry is disabled in `.streamlit/config.toml`.
