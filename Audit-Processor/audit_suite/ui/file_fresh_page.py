@@ -6,7 +6,9 @@ download is clicked or the table is sent to another tool.
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
+import re
 from functools import lru_cache
 
 import pandas as pd
@@ -16,8 +18,14 @@ from openpyxl.utils import get_column_letter
 from ..audits.registry import AUDITS
 from ..common.excel import XLSX_MIME
 from ..common.files import InputFileError, MemoryUpload, validate_upload
+from ..config import FILE_FRESH_MAX_UPLOAD_BYTES
 from ..file_fresh import cleaning, combine, export, handoff, table
 from .common import apply_styles, clear_uploaded_data, hero
+
+try:  # optional add-on: drag & drop column ordering (the built-in tools work without it)
+    from streamlit_sortables import sort_items
+except ImportError:  # pragma: no cover - depends on the install
+    sort_items = None
 
 STEPS = ("1. Upload", "2. Confirm table", "3. Choose columns", "4. Quick clean", "5. Export")
 UPLOAD_TYPES = ("csv", "xlsx", "xlsm", "xls")
@@ -26,7 +34,7 @@ BIG_FILE_ROWS = 100_000
 READY, REVIEW, DONE = "Ready", "Needs Review", "Completed"
 STATE_KEYS = ("ff_stage", "ff_uploads", "ff_files", "ff_recipe", "ff_gen", "ff_recipe_id", "ff_setup_file",
               "ff_handoff_hr", "ff_pending_order", "ff_col_search")
-STATE_PREFIXES = ("ff_hdr_", "ff_pick_", "ff_cols_", "ff_sheet_", "ff_keep_")
+STATE_PREFIXES = ("ff_hdr_", "ff_pick_", "ff_cols_", "ff_sheet_", "ff_keep_", "ff_rf_", "ff_sort_", "ff_move_", "ff_rn_")
 
 
 def clear_file_fresh_data() -> None:
@@ -205,11 +213,19 @@ def _quick_convert(names: list[str]) -> None:
                                key="ff_conv_all")
 
 
+def _size_kwargs(limit_mb: int) -> dict:
+    """Per-widget upload limit (newer Streamlit); older versions use server.maxUploadSize alone."""
+    import inspect
+    return {"max_upload_size": limit_mb} if "max_upload_size" in inspect.signature(st.file_uploader).parameters else {}
+
+
 def _stage_upload() -> None:
-    uploaded = st.file_uploader("Drop one or more Excel / CSV files", type=list(UPLOAD_TYPES), accept_multiple_files=True, key="ff_uploader")
+    limit_mb = FILE_FRESH_MAX_UPLOAD_BYTES // (1024 * 1024)
+    uploaded = st.file_uploader(f"Drop one or more Excel / CSV files (up to {limit_mb} MB each)", type=list(UPLOAD_TYPES),
+                                accept_multiple_files=True, key="ff_uploader", **_size_kwargs(limit_mb))
     for item in uploaded or []:
         try:
-            upload = validate_upload(item.name, item.getvalue())
+            upload = validate_upload(item.name, item.getvalue(), max_bytes=FILE_FRESH_MAX_UPLOAD_BYTES)
         except InputFileError as exc:
             st.error(str(exc))
             continue
@@ -311,6 +327,116 @@ def _drop_keep(keep_key: str, columns: list[str]) -> None:
     st.session_state[keep_key] = [c for c in st.session_state.get(keep_key, []) if c not in set(columns)]
 
 
+def _move(keep_key: str, picked: list[str], where: str) -> None:
+    current = list(st.session_state.get(keep_key, []))
+    chosen = [c for c in current if c in set(picked)]
+    rest = [c for c in current if c not in set(picked)]
+    st.session_state[keep_key] = chosen + rest if where == "top" else rest + chosen
+
+
+def _sort_keep(keep_key: str, columns: list[str], how: str) -> None:
+    current = list(st.session_state.get(keep_key, []))
+    if how == "file":
+        position = {c: i for i, c in enumerate(columns)}
+        st.session_state[keep_key] = sorted(current, key=lambda c: position.get(c, len(position)))
+    else:
+        st.session_state[keep_key] = sorted(current, key=lambda c: c.casefold(), reverse=how == "za")
+
+
+def _bump_renames() -> None:
+    st.session_state["ff_rn_ver"] = st.session_state.get("ff_rn_ver", 0) + 1
+
+
+def _find_replace_names(kept: list[str]) -> None:
+    find, repl = st.session_state.get("ff_rn_find", ""), st.session_state.get("ff_rn_repl", "")
+    if not find:
+        st.session_state["ff_rn_msg"] = ("error", "Type the text to find in the column names.")
+        return
+    renames = dict(_recipe().renames)
+    changed = 0
+    for col in kept:
+        name = renames.get(col) or col
+        new = re.sub(re.escape(find), lambda _m: repl, name, flags=re.IGNORECASE).strip()
+        if new and new != name:
+            renames[col] = new
+            changed += 1
+    _recipe().renames = {c: n for c, n in renames.items() if n and n != c}
+    st.session_state["ff_rn_msg"] = ("success", f"Renamed {changed} column(s).") if changed else ("info", f"No kept column name contains “{find}”.")
+    _bump_renames()
+
+
+def _paste_names(kept: list[str]) -> None:
+    lines = [ln.strip() for ln in st.session_state.get("ff_rn_paste", "").splitlines()]
+    while len(lines) > len(kept) and not lines[-1]:  # ignore extra empty lines at the end
+        lines.pop()
+    if len(lines) != len(kept):
+        st.session_state["ff_rn_msg"] = ("error", f"Paste exactly {len(kept)} line(s), one per kept column in the current order "
+                                                  f"(got {len(lines)}). Leave a line empty to keep that column's name.")
+        return
+    renames = {c: n for c, n in _recipe().renames.items() if c not in kept}
+    renames.update({c: n for c, n in zip(kept, lines) if n and n != c})
+    _recipe().renames = renames
+    st.session_state["ff_rn_msg"] = ("success", f"Applied {sum(1 for n in lines if n)} name(s) from the list.")
+    _bump_renames()
+
+
+def _clear_renames(kept: list[str]) -> None:
+    _recipe().renames = {c: n for c, n in _recipe().renames.items() if c not in kept}
+    _bump_renames()
+
+
+def _arrange(keep_key: str, kept: list[str], columns: list[str], gen: int) -> tuple[list[str], dict[str, str]]:
+    """Order + rename tools for the kept columns. -> (final order, renames {original: new name})."""
+    recipe = _recipe()
+    lookup = {cleaning.normalize_header(k): v for k, v in recipe.renames.items()}
+    current = {c: lookup.get(cleaning.normalize_header(c), "") for c in kept}
+    order_tab, rename_tab = st.tabs(["↕ Order", "✎ Rename"])
+    with order_tab:
+        if sort_items is not None:
+            labels = {(f"{c}  →  {current[c]}" if current[c] else c): c for c in kept}
+            st.caption("Drag the columns into the order you want (left to right = first to last in the file).")
+            dragged = sort_items(list(labels), key="ff_sort_" + hashlib.sha1("|".join(kept).encode()).hexdigest()[:12])
+            new_order = [labels[d] for d in dragged if d in labels]
+            if len(new_order) == len(kept) and new_order != kept:
+                st.session_state["ff_pending_order"] = (keep_key, new_order)
+                st.rerun()
+        else:
+            st.caption("Tip: install `streamlit-sortables` for drag & drop. Meanwhile use the tools below or the Order numbers in the Rename tab.")
+        picked = st.multiselect("Select columns to move", kept, key=f"ff_move_{gen}", placeholder="Pick one or more columns…")
+        b = st.columns(5)
+        b[0].button("⤒ Move to top", on_click=_move, args=(keep_key, picked, "top"), disabled=not picked, width="stretch")
+        b[1].button("⤓ Move to bottom", on_click=_move, args=(keep_key, picked, "bottom"), disabled=not picked, width="stretch")
+        b[2].button("Sort A → Z", on_click=_sort_keep, args=(keep_key, columns, "az"), width="stretch")
+        b[3].button("Sort Z → A", on_click=_sort_keep, args=(keep_key, columns, "za"), width="stretch")
+        b[4].button("Reset to file order", on_click=_sort_keep, args=(keep_key, columns, "file"), width="stretch")
+    with rename_tab:
+        grid = pd.DataFrame({"Order": range(1, len(kept) + 1), "Column": kept, "Rename to": [current[c] for c in kept]})
+        signature = hashlib.sha1(("|".join(kept) + f"#{st.session_state.get('ff_rn_ver', 0)}").encode()).hexdigest()[:12]
+        edited = st.data_editor(grid, key=f"ff_cols_{gen}_{signature}", hide_index=True, width="stretch", disabled=["Column"], num_rows="fixed",
+                                column_config={"Order": st.column_config.NumberColumn(min_value=1, step=1, help="Lower numbers come first"),
+                                               "Rename to": st.column_config.TextColumn(help="Leave empty to keep the original name")})
+        with st.popover("Bulk rename…"):
+            st.markdown("**Find & replace in names**")
+            f1, f2 = st.columns(2)
+            f1.text_input("Find", key="ff_rn_find", placeholder="e.g. Employee ")
+            f2.text_input("Replace with", key="ff_rn_repl", placeholder="e.g. EE ")
+            st.button("Replace in all kept names", on_click=_find_replace_names, args=(kept,), key="ff_rn_apply")
+            st.markdown("**Paste a list of names**")
+            st.text_area(f"One name per line, {len(kept)} line(s), in the current column order", key="ff_rn_paste",
+                         placeholder="\n".join(kept[:3]) + ("\n…" if len(kept) > 3 else ""), height=150)
+            st.button("Apply pasted names", on_click=_paste_names, args=(kept,), key="ff_rn_paste_apply")
+            st.button("Clear all renames", on_click=_clear_renames, args=(kept,), key="ff_rn_clear")
+        msg = st.session_state.pop("ff_rn_msg", None)
+        if msg:
+            getattr(st, msg[0])(msg[1])
+    final = list(edited.sort_values("Order", kind="stable")["Column"])
+    if final != kept:  # Order numbers changed: show the new order everywhere
+        st.session_state["ff_pending_order"] = (keep_key, final)
+        st.rerun()
+    renames = {c: r.strip() for c, r in zip(edited["Column"], edited["Rename to"]) if isinstance(r, str) and r.strip() and r.strip() != c}
+    return final, renames
+
+
 def _load_recipe(gen: int) -> None:
     with st.expander("Saved recipes"):
         loaded = st.file_uploader("Load a recipe (.json)", type=["json"], key="ff_recipe_upload")
@@ -371,20 +497,8 @@ def _stage_columns() -> None:
     renames: dict[str, str] = {}
     final = list(kept)
     if kept:
-        with st.expander(f"Reorder or rename the {len(kept)} kept column(s)", expanded=len(kept) <= 15):
-            start = list(kept)
-            lookup = {cleaning.normalize_header(k): v for k, v in recipe.renames.items()}
-            grid = pd.DataFrame({"Order": range(1, len(start) + 1), "Column": start,
-                                 "Rename to": [lookup.get(cleaning.normalize_header(c), "") for c in start]})
-            edited = st.data_editor(grid, key=f"ff_cols_{gen}_{hashlib.sha1('|'.join(start).encode()).hexdigest()[:12]}",
-                                    hide_index=True, width="stretch", disabled=["Column"], num_rows="fixed",
-                                    column_config={"Order": st.column_config.NumberColumn(min_value=1, step=1, help="Lower numbers come first"),
-                                                   "Rename to": st.column_config.TextColumn(help="Leave empty to keep the original name")})
-            final = list(edited.sort_values("Order", kind="stable")["Column"])
-            if final != start:  # show the new order in the "keep" list too
-                st.session_state["ff_pending_order"] = (keep_key, final)
-                st.rerun()
-            renames = {c: r.strip() for c, r in zip(edited["Column"], edited["Rename to"]) if isinstance(r, str) and r.strip() and r.strip() != c}
+        with st.expander(f"Arrange & rename the {len(kept)} kept column(s)", expanded=len(kept) <= 30):
+            final, renames = _arrange(keep_key, list(kept), columns, gen)
     recipe.columns = None if (final == columns and not renames) else final
     recipe.renames = renames
 
@@ -400,6 +514,75 @@ def _stage_columns() -> None:
 
 
 # ---- stage 4: quick clean ----
+
+FILTER_MATCH_LABELS = {"any_of": "is any of", "contains": "contains", "blank": "is blank"}
+
+
+def _value_options(frame: pd.DataFrame, column: str, limit: int = 300) -> list[str]:
+    """Distinct values in the preview, most common first (for the row-filter picker)."""
+    if column not in frame.columns:
+        return []
+    values = frame[column].map(cleaning.display_value)
+    return [v for v in values[values != ""].value_counts().index[:limit]]
+
+
+def _values_key(column: str) -> str:
+    return "ff_rf_values_" + hashlib.sha1(column.encode()).hexdigest()[:10]  # per column: old picks never leak across
+
+
+def _add_filter(column: str) -> None:
+    state = st.session_state
+    values = [v for v in state.get(_values_key(column), []) if str(v).strip()]
+    match = state.get("ff_rf_match", "any_of")
+    if match != "blank" and not values:
+        state["ff_rf_error"] = "Pick or type at least one value."
+        return
+    _recipe().row_filters.append({"column": column, "action": state.get("ff_rf_action", "keep"), "match": match,
+                                  "values": [] if match == "blank" else values})
+    state[_values_key(column)] = []
+
+
+def _row_filters(original: pd.DataFrame, kept_cols: list[str]) -> None:
+    recipe = _recipe()
+    title = f"Row filters ({len(recipe.row_filters)} active)" if recipe.row_filters else "Row filters"
+    with st.expander(title, expanded=bool(recipe.row_filters)):
+        st.caption("Keep or remove rows by what a column holds. Text compares ignore upper/lower case and extra spaces. "
+                   "Filters run in order, after find & replace, on the whole file when you export.")
+        for i, rule in enumerate(list(recipe.row_filters)):
+            a, b, c = st.columns([7, 1, 1], vertical_alignment="center")
+            mask = cleaning.filter_mask(original, rule)
+            hits = "column not in this file" if mask is None else f"{int(mask.sum()):,} matching row(s) in preview"
+            a.markdown(f"{i + 1}. {cleaning.filter_label(rule)}  \n:gray[{hits}]")
+            if b.button("↑", key=f"ff_rf_up_{i}", disabled=i == 0, help="Run this filter earlier"):
+                recipe.row_filters[i - 1], recipe.row_filters[i] = recipe.row_filters[i], recipe.row_filters[i - 1]
+                st.rerun()
+            if c.button("✕", key=f"ff_rf_rm_{i}", help="Remove this filter"):
+                recipe.row_filters.pop(i)
+                st.rerun()
+        if not kept_cols:
+            return
+        c1, c2, c3 = st.columns([2, 1.2, 1.4])
+        column = c1.selectbox("Column", kept_cols, key="ff_rf_column")
+        c2.selectbox("Rows to", ["keep", "remove"], key="ff_rf_action",
+                     format_func=lambda a: "Keep only rows" if a == "keep" else "Remove rows")
+        match = c3.selectbox("Where the column", list(FILTER_MATCH_LABELS), key="ff_rf_match", format_func=FILTER_MATCH_LABELS.get)
+        if match != "blank":
+            options = _value_options(original, column)
+            st.multiselect("Values" if match == "any_of" else "Text to look for", options, key=_values_key(column), accept_new_options=True,
+                           placeholder="Pick from the preview or type a value and press Enter…",
+                           help="Values listed come from the preview rows; type any other value and press Enter.")
+        draft = {"column": column, "action": st.session_state.get("ff_rf_action", "keep"), "match": match,
+                 "values": st.session_state.get(_values_key(column), [])}
+        # Count on the preview as the new filter would see it: cleaned and filtered so far, original names.
+        base = cleaning.apply_recipe(original, dataclasses.replace(recipe, renames={}, drop_duplicates=False))[0]
+        mask = cleaning.filter_mask(base, draft)
+        if mask is not None:
+            kept = int(mask.sum()) if draft["action"] == "keep" else len(base) - int(mask.sum())
+            st.caption(f"Preview: this filter would keep {kept:,} of {len(base):,} row(s).")
+        st.button("Add filter", key="ff_rf_add", on_click=_add_filter, args=(column,), type="primary")
+        error = st.session_state.pop("ff_rf_error", None)
+        if error:
+            st.error(error)
 
 def _stage_clean() -> None:
     recipe = _recipe()
@@ -441,6 +624,7 @@ def _stage_clean() -> None:
             if st.form_submit_button("Add fix") and find:
                 recipe.replacements.append({"column": column, "find": find, "replace": repl, "whole_cell": whole})
                 st.rerun()
+    _row_filters(original, kept_cols)
     _, cleaned, report, _, _ = _result(name)  # after the controls above have updated the recipe
     st.markdown("---")
     if _is_partial(name):
@@ -486,14 +670,15 @@ def _combined_bytes(jobs: dict[str, tuple], add_source: bool, fmt: str):
     return lambda: export.render(_combined_frame(jobs, add_source), fmt)
 
 
-def _hand_to_audits(target: handoff.AuditTarget, name: str, frame: pd.DataFrame, source_names: list[str]) -> None:
+def _hand_to_audits(target: handoff.AuditTarget, name: str, frame: pd.DataFrame, source_names: list[str],
+                    text_source: bool = False) -> None:
     signature = list(target.audit_keys) + ([] if target.audit_keys else ["__portfolio_only__"])
     if st.session_state.get("chosen_signature") != signature:
         clear_uploaded_data()  # audit uploads only; File Fresh state is kept
     for key in AUDITS:
         st.session_state[f"select_{key}"] = key in target.audit_keys
     st.session_state["select_portfolio_only"] = not target.audit_keys
-    handoff.to_audit_slot(st.session_state.setdefault("upload_cache", {}), target.slot, name, frame)
+    handoff.to_audit_slot(st.session_state.setdefault("upload_cache", {}), target.slot, name, frame, text_source)
     st.session_state.update({"chosen_audits": list(target.audit_keys), "chosen_portfolio_only": not target.audit_keys,
                              "chosen_signature": signature, "workflow_stage": 2})
     _mark_completed(source_names)
@@ -548,17 +733,23 @@ def _stage_export() -> None:
         source_names = list(jobs) if source == "Combined" else [source]
         targets = handoff.audit_targets()
         choice = st.selectbox("To", ["HR Data Toolbox (working file)"] + [t.label for t in targets], key="ff_handoff_target")
+        text_source = all(n.lower().endswith(".csv") for n in source_names)
         if st.button("Send and open", type="primary"):
-            with st.spinner("Cleaning the full file…"):
-                frame = _combined_frame(jobs, add_source) if source == "Combined" else _full_clean(*jobs[source])[0]
-            if choice.startswith("HR Data Toolbox"):
-                handoff.to_hr_working_file(st.session_state, send_name, frame)
-                _mark_completed(source_names)
-                st.switch_page(st.session_state["_pages"]["hr"])
-            else:
-                _hand_to_audits(next(t for t in targets if t.label == choice), send_name, frame, source_names)
-                st.switch_page(st.session_state["_pages"]["audits"])
-        st.caption("The cleaned table is passed in memory; nothing is written to disk.")
+            try:
+                with st.spinner("Cleaning the full file…"):
+                    frame = _combined_frame(jobs, add_source) if source == "Combined" else _full_clean(*jobs[source])[0]
+                if choice.startswith("HR Data Toolbox"):
+                    handoff.to_hr_working_file(st.session_state, send_name, frame)
+                    _mark_completed(source_names)
+                    st.switch_page(st.session_state["_pages"]["hr"])
+                else:
+                    _hand_to_audits(next(t for t in targets if t.label == choice), send_name, frame, source_names, text_source)
+                    st.switch_page(st.session_state["_pages"]["audits"])
+            except (InputFileError, ValueError) as exc:
+                st.error(str(exc))
+        st.caption("The cleaned table is passed in memory; nothing is written to disk. "
+                   + ("CSV files go to the audits as CSV (fast, no Excel row limit)." if text_source
+                      else "Excel files go across as Excel so dates and numbers keep their types."))
     st.download_button("Save this recipe for next time", _recipe().to_json(), "File Fresh recipe.json", "application/json", key="ff_save_recipe_export")
     _nav(5)
 

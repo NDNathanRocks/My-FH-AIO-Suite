@@ -6,7 +6,10 @@ import re
 APP_TITLE = "Audit Prepper"
 DATE_FMT = "%Y-%m-%d"
 HELP_EMAIL = "mySchedulehelpline@fraserhealth.ca"
-MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024  # audits + HR Data Toolbox, per file
+# File Fresh takes bigger exports so they can be trimmed before an audit/HR run.
+# .streamlit/config.toml server.maxUploadSize must be at least this (in MB).
+FILE_FRESH_MAX_UPLOAD_BYTES = 500 * 1024 * 1024
 UPLOAD_TYPES = ("csv", "xlsx", "xlsm", "xls")
 EMAIL_RE = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.IGNORECASE)
 

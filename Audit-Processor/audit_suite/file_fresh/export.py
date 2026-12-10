@@ -40,6 +40,24 @@ def csv_cell(value) -> str:
     return str(_csv_safe(value) if isinstance(value, str) else value)
 
 
+def plain_text_rows(frame: pd.DataFrame) -> list[list[str]]:
+    """Header + rows as text, exactly as a CSV reader would give them back (blank -> "").
+
+    For tables that came from CSV files (every cell already text). No formula-safety
+    prefix: this is for handing data to another tool, not for opening in Excel.
+    """
+    def text(value) -> str:
+        return "" if value is None or (not isinstance(value, str) and pd.isna(value)) else str(value)
+    return [[str(c) for c in frame.columns]] + [[text(v) for v in row] for row in frame.itertuples(index=False, name=None)]
+
+
+def plain_csv(rows: list[list[str]]) -> bytes:
+    """Comma-separated UTF-8 CSV of already-text rows (see plain_text_rows)."""
+    buf = io.StringIO(newline="")
+    csv.writer(buf).writerows(rows)
+    return buf.getvalue().encode("utf-8")
+
+
 def fresh_name(source_name: str, fmt: str, suffix: str = " - Fresh") -> str:
     stem = re.sub(r"[^\w .()-]+", "_", Path(source_name).stem).strip() or "file"
     return f"{stem}{suffix}.{fmt}"

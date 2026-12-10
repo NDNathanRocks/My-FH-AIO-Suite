@@ -29,6 +29,9 @@ class Recipe:
     drop_duplicates: bool = False
     duplicate_columns: list[str] | None = None  # None = compare every kept column
     replacements: list[dict] = field(default_factory=list)  # {"column","find","replace","whole_cell"}
+    # {"column", "action": "keep"|"remove", "match": "any_of"|"contains"|"blank", "values": [...]}
+    # Applied in order after find & replace; text compares ignore case and extra spaces.
+    row_filters: list[dict] = field(default_factory=list)
 
     def to_json(self) -> str:
         return json.dumps({"version": RECIPE_VERSION, **asdict(self)}, indent=2)
@@ -54,6 +57,7 @@ class CleanReport:
     duplicates_removed: int = 0
     cells_trimmed: int = 0
     cells_replaced: int = 0
+    rows_filtered: int = 0
     blank_columns_removed: list[str] = field(default_factory=list)
     missing_columns: list[str] = field(default_factory=list)  # recipe columns the file lacks
 
@@ -61,6 +65,7 @@ class CleanReport:
         out = [f"{self.rows_in:,} row(s) in → {self.rows_out:,} out"]
         for label, n in (("blank row(s) removed", self.blank_rows_removed),
                          ("repeated header row(s) removed", self.repeated_headers_removed),
+                         ("row(s) removed by row filters", self.rows_filtered),
                          ("duplicate row(s) removed", self.duplicates_removed),
                          ("cell(s) trimmed", self.cells_trimmed), ("cell(s) replaced", self.cells_replaced)):
             if n:
@@ -84,13 +89,22 @@ def _arrow_strings(col: pd.Series):
         return None
 
 
+def _as_text(value) -> str:
+    """Text form of a non-blank cell; a whole float shows as an integer (7.0 -> "7"), as in CSV export."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
 def _unique_text(col: pd.Series):
     """Factorise a mixed-type column so text work runs once per distinct value.
 
     Returns (codes, original uniques, arrow text of uniques); code -1 means blank/NA.
     """
     codes, uniques = pd.factorize(col, use_na_sentinel=True)
-    texts = pa.array([u if isinstance(u, str) else str(u) for u in uniques], pa.string())
+    texts = pa.array([_as_text(u) for u in uniques], pa.string())
     return codes, uniques, texts
 
 
@@ -190,6 +204,77 @@ def _resolve(frame: pd.DataFrame, names: list[str]) -> tuple[list[str], list[str
     return found, missing
 
 
+FILTER_ACTIONS = ("keep", "remove")
+FILTER_MATCHES = ("any_of", "contains", "blank")
+
+
+def display_value(value) -> str:
+    """How a cell is offered / compared in row filters (blank -> "")."""
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
+        return ""
+    return re.sub(r"\s+", " ", _as_text(value)).strip()
+
+
+def filter_label(rule: dict) -> str:
+    """Plain-language description of one row filter."""
+    verb = "Keep only rows" if rule.get("action", "keep") == "keep" else "Remove rows"
+    match, values = rule.get("match", "any_of"), [str(v) for v in rule.get("values") or []]
+    shown = ", ".join(f"“{v}”" for v in values[:5]) + (f" +{len(values) - 5} more" if len(values) > 5 else "")
+    if match == "blank":
+        what = "is blank"
+    elif match == "contains":
+        what = f"contains {' or '.join(f'“{v}”' for v in values[:5])}" + (" …" if len(values) > 5 else "")
+    else:
+        what = f"is {shown}" if len(values) == 1 else f"is any of {shown}"
+    return f"{verb} where **{rule.get('column', '')}** {what}"
+
+
+def filter_mask(frame: pd.DataFrame, rule: dict) -> pd.Series | None:
+    """Rows matching the rule's condition (None when the column is missing or the rule is empty)."""
+    cols, _ = _resolve(frame, [rule.get("column", "")])
+    if not cols:
+        return None
+    col = frame[cols[0]]
+    match = rule.get("match", "any_of")
+    if match == "blank":
+        return _blank_series(col)
+    wanted = [normalize_header(v) for v in rule.get("values") or [] if normalize_header(v)]
+    if not wanted:
+        return None
+    norm = _norm_series(col)
+    if match == "contains":
+        hit = pd.Series(False, index=frame.index)
+        for w in wanted:
+            hit |= norm.str.contains(w, regex=False)
+        return hit
+    return norm.isin(set(wanted))
+
+
+def apply_row_filters(frame: pd.DataFrame, rules: list[dict], blank_columns=()) -> tuple[pd.DataFrame, int, list[str]]:
+    """-> (filtered frame, rows removed, columns the rules name that the frame lacks).
+
+    ``blank_columns``: columns already removed for being empty; a rule on one of them
+    still applies (every cell counts as blank).
+    """
+    removed, missing = 0, []
+    blank_norm = {normalize_header(c) for c in blank_columns}
+    for rule in rules or []:
+        mask = filter_mask(frame, rule)
+        if mask is None and normalize_header(rule.get("column", "")) in blank_norm:
+            empty = rule.get("match") == "blank"
+            mask = pd.Series(empty, index=frame.index)
+            if not empty and not [v for v in rule.get("values") or [] if normalize_header(v)]:
+                continue
+        if mask is None:
+            if not _resolve(frame, [rule.get("column", "")])[0]:
+                missing.append(str(rule.get("column", "")))
+            continue
+        drop = ~mask if rule.get("action", "keep") == "keep" else mask
+        removed += int(drop.sum())
+        frame = frame[~drop]
+    return frame, removed, missing
+
+
 def apply_recipe(frame: pd.DataFrame, recipe: Recipe) -> tuple[pd.DataFrame, CleanReport]:
     """Return (cleaned frame, report). The input frame is never modified.
 
@@ -244,6 +329,10 @@ def apply_recipe(frame: pd.DataFrame, recipe: Recipe) -> tuple[pd.DataFrame, Cle
             hit = texts.str.contains(pattern, regex=True)
             out.loc[hit.index[hit], col] = texts[hit].str.replace(pattern, lambda _m: repl, regex=True)
         report.cells_replaced += int(hit.sum())
+
+    if recipe.row_filters:
+        out, report.rows_filtered, missing = apply_row_filters(out, recipe.row_filters, report.blank_columns_removed)
+        report.missing_columns += [m for m in missing if m not in report.missing_columns]
 
     if recipe.drop_duplicates and len(out) and len(out.columns):
         subset = _resolve(out, recipe.duplicate_columns)[0] if recipe.duplicate_columns else []

@@ -13,7 +13,8 @@ from datetime import datetime
 import streamlit as st
 
 from ..common.excel import XLSX_MIME
-from ..common.files import InputFileError, validate_upload
+from ..common.files import InputFileError, MemoryUpload, validate_upload
+from ..config import FILE_FRESH_MAX_UPLOAD_BYTES, MAX_UPLOAD_BYTES
 from ..file_fresh.handoff import HR_SESSION_KEY
 from ..hr_toolbox import load, process, sheets
 from ..hr_toolbox.engine import cascade_ref, is_cascade, processing_order
@@ -58,7 +59,9 @@ def display_frame(frame, **kwargs):
 
 
 def _stream(uploaded):
-    return validate_upload(uploaded.name, uploaded.getvalue(), allowed=HR_TYPES).stream()
+    # A table handed over from File Fresh was already accepted there (500 MB limit).
+    limit = FILE_FRESH_MAX_UPLOAD_BYTES if isinstance(uploaded, MemoryUpload) else MAX_UPLOAD_BYTES
+    return validate_upload(uploaded.name, uploaded.getvalue(), allowed=HR_TYPES, max_bytes=limit).stream()
 
 
 def _capabilities():

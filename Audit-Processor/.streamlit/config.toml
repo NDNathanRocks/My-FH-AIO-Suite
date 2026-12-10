@@ -5,4 +5,5 @@ gatherUsageStats = false
 toolbarMode = "minimal"
 
 [server]
-maxUploadSize = 200
+# File Fresh accepts up to 500 MB; audits and HR check 200 MB themselves (audit_suite/config.py).
+maxUploadSize = 500

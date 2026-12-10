@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from ..config import COMBINED_ID_COLUMNS, MAX_UPLOAD_BYTES, UPLOAD_TYPES
+from ..config import COMBINED_ID_COLUMNS, FILE_FRESH_MAX_UPLOAD_BYTES, MAX_UPLOAD_BYTES, UPLOAD_TYPES
 from .text import clean_text, employee_key, normalize_header
 
 # Standard ID columns that may instead be supplied by an "Employee Number & Name" column.
@@ -73,7 +73,11 @@ def validate_upload(name: str, data: bytes, allowed=UPLOAD_TYPES, max_bytes: int
     if not data:
         raise InputFileError(f"{safe_name}: the file is empty.")
     if len(data) > max_bytes:
-        raise InputFileError(f"{safe_name}: exceeds the {max_bytes // (1024 * 1024)} MB limit.")
+        hint = ""
+        if max_bytes < FILE_FRESH_MAX_UPLOAD_BYTES:
+            hint = (f" Open File Fresh (takes files up to {FILE_FRESH_MAX_UPLOAD_BYTES // (1024 * 1024)} MB), keep only the "
+                    "columns/rows you need, then use 'Continue in another tool' to send the smaller table here.")
+        raise InputFileError(f"{safe_name}: exceeds the {max_bytes // (1024 * 1024)} MB limit.{hint}")
     return MemoryUpload(safe_name, bytes(data))
 
 
