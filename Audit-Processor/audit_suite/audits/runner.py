@@ -45,6 +45,8 @@ class ToolRun:
     audit: Optional[AuditDefinition] = None
     seconds: float = 0.0
     source_files: list[str] = field(default_factory=list)
+    # Extra reference workbooks (Unprocessed TORs: PCs / Managers / Sustainment): (label, file name, bytes, rows)
+    extra_files: list[tuple[str, str, bytes, int]] = field(default_factory=list)
 
     def employees_flagged(self) -> Optional[int]:
         if self.result is None or self.result.empty:
@@ -99,12 +101,20 @@ def _apply_portfolio(result, id_column, schedule_audit, supervisor, portfolio_ma
                                   match.get("date_column"), match.get("allow_employee_fallback", True))
 
 
+def _add_id_notes(result, *tables):
+    """Say so in the run notes when an EE ID was read from an 'Employee Number & Name' column."""
+    notes = [n for t in tables for n in t.attrs.get("id_notes", [])]
+    if notes:
+        result.attrs["summary_messages"] = list(result.attrs.get("summary_messages", [])) + notes
+
+
 def process_audit(audit, uploaded_file, schedule_audit=None, supervisor=None, audit_options=None, portfolio_match=None):
     """Single-source audit. Returns (result, workbook bytes, filename)."""
     table = read_table(uploaded_file, audit.expected_columns, audit.required_columns)
     result = audit.processor(table, **(audit_options or {}))
     result.attrs.setdefault("rows_read", len(table))
     result.attrs.setdefault("blank_rows_skipped", table.attrs.get("blank_rows_skipped", 0))
+    _add_id_notes(result, table)
     if schedule_audit is not None and supervisor is not None:
         attrs = dict(result.attrs)
         result = _apply_portfolio(result, audit.employee_id_column, schedule_audit, supervisor, portfolio_match)
@@ -120,6 +130,7 @@ def process_leave_cascade(audit, schedule_upload, time_upload, schedule_audit=No
     result = audit_leave_cascade(schedule_table, time_table)
     result.attrs["rows_read"] = len(schedule_table)
     result.attrs["blank_rows_skipped"] = schedule_table.attrs.get("blank_rows_skipped", 0) + time_table.attrs.get("blank_rows_skipped", 0)
+    _add_id_notes(result, schedule_table, time_table)
     if schedule_audit is not None and supervisor is not None:
         attrs = dict(result.attrs)
         result = _apply_portfolio(result, "EE ID", schedule_audit, supervisor, portfolio_match)
@@ -170,7 +181,28 @@ def run_tool(key: str, name: str, fn: Callable[[], tuple], audit=None) -> ToolRu
         run.notes.append(f"{run.blank_rows_skipped} fully blank source row(s) skipped.")
     if "Portfolio Description" in result.columns and result["Portfolio Description"].eq("No Matched Portfolio").any():
         run.status = "warning"
+    if audit is not None and audit.key == "unprocessed_tors":
+        _add_tor_split_files(run)
     return run
+
+
+def _add_tor_split_files(run: ToolRun) -> None:
+    """PCs / Managers / Sustainment workbooks next to the full TOR file. A failure here never fails the audit."""
+    from .tor_splits import SPLITS, split_unprocessed_tors
+    try:
+        split = split_unprocessed_tors(run.result)
+        for key, label in SPLITS:
+            if key in split.frames:
+                title = f"{run.audit.name} - {label}"
+                rows = split.frames[key]
+                run.extra_files.append((label, output_filename(title),
+                                        audit_workbook_bytes(rows, title, run.audit.source_name), len(rows)))
+        run.notes.extend(split.notes)
+    except Exception as exc:  # the full audit file is still correct and downloadable
+        log.exception("TOR split files failed")
+        run.extra_files.clear()
+        run.notes.append(f"Split files (PCs / Managers / Sustainment) could not be made: {type(exc).__name__}: {exc}")
+        run.status = "warning"
 
 
 def run_report_frame(runs: list[ToolRun]) -> pd.DataFrame:
@@ -222,5 +254,9 @@ def all_results_zip(runs: list[ToolRun], generated_at: Optional[datetime] = None
                 n += 1
             used.add(name.casefold())
             zf.writestr(name, run.payload)
+            for _label, extra_name, extra_bytes, _rows in run.extra_files:
+                if extra_name.casefold() not in used:
+                    used.add(extra_name.casefold())
+                    zf.writestr(extra_name, extra_bytes)
         zf.writestr(report_filename(generated_at), run_report_csv(runs, generated_at))
     return buffer.getvalue()

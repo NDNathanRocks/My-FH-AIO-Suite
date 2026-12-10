@@ -8,24 +8,52 @@ import csv
 import io
 import re
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pandas as pd
 
-from ..config import MAX_UPLOAD_BYTES, UPLOAD_TYPES
-from .text import clean_text, normalize_header
+from ..config import COMBINED_ID_COLUMNS, MAX_UPLOAD_BYTES, UPLOAD_TYPES
+from .text import clean_text, employee_key, normalize_header
+
+# Standard ID columns that may instead be supplied by an "Employee Number & Name" column.
+ID_COLUMNS = ("EE ID", "Employee ID", "EmployeeNumber", "Employee Number")
+_ID_NORM = {normalize_header(c) for c in ID_COLUMNS}
+_COMBINED_NORM = [normalize_header(c) for c in COMBINED_ID_COLUMNS]
+
+
+def _has_required(required_norm: set, row_norm: set) -> bool:
+    """All required headers present; a missing ID column counts as present when a combined
+    'Employee Number & Name' column is there (the ID is derived from it in require_columns)."""
+    missing = required_norm - row_norm
+    return all(m in _ID_NORM for m in missing) and (not missing or any(c in row_norm for c in _COMBINED_NORM))
 
 
 class InputFileError(ValueError):
     """A user-facing problem with an uploaded file (message is safe to display)."""
 
 
+EXCEL_SUFFIXES = (".xlsx", ".xlsm", ".xls")
+
+
 @dataclass(frozen=True)
 class MemoryUpload:
-    """Upload snapshot that survives Streamlit widget cleanup between stages."""
+    """Upload snapshot that survives Streamlit widget cleanup between stages.
+
+    An Excel upload is parsed once (``read_raw``) and the parsed rows are kept on the
+    object with their original cell types (dates, numbers), so later reads (column
+    pickers, every audit sharing the export, the run) are as fast as a CSV without the
+    type loss of a real CSV conversion. The rows live only as long as the upload.
+    """
     name: str
     data: bytes
+    _rows: object = field(default=None, compare=False, repr=False)
+
+    def remember_rows(self, rows) -> None:
+        object.__setattr__(self, "_rows", rows)
+
+    def is_excel(self) -> bool:
+        return Path(self.name).suffix.lower() in EXCEL_SUFFIXES
 
     def getvalue(self) -> bytes:
         return self.data
@@ -61,7 +89,14 @@ def _read_excel(data: bytes, engine: str, name: str) -> list[list[object]]:
 
 
 def read_raw(uploaded_file) -> list[list[object]]:
-    """Read the first worksheet / CSV into raw rows (no header detection)."""
+    """Read the first worksheet / CSV into raw rows (no header detection).
+
+    Excel rows are cached on a ``MemoryUpload`` after the first parse; each call gets
+    its own copy so callers can never change the cached rows.
+    """
+    cached = getattr(uploaded_file, "_rows", None)
+    if cached is not None:
+        return [list(row) for row in cached]
     data = uploaded_file.getvalue()
     name = Path(uploaded_file.name).name
     suffix = Path(name).suffix.lower()
@@ -84,10 +119,13 @@ def read_raw(uploaded_file) -> list[list[object]]:
                 raise InputFileError(f"{name}: the CSV is empty.")
             return rows
         raise InputFileError(f"{name}: the CSV could not be decoded. Last error: {last_error}")
-    if suffix in (".xlsx", ".xlsm"):
-        return _read_excel(data, "openpyxl", name)
-    if suffix == ".xls":
-        return _read_excel(data, "xlrd", name)
+    if suffix in EXCEL_SUFFIXES:
+        rows = _read_excel(data, "xlrd" if suffix == ".xls" else "openpyxl", name)
+        remember = getattr(uploaded_file, "remember_rows", None)
+        if remember is not None:
+            remember(rows)
+            return [list(row) for row in rows]
+        return rows
     raise InputFileError(f"{name}: unsupported file type. Upload CSV, XLSX, XLSM, or XLS.")
 
 
@@ -98,7 +136,7 @@ def locate_table(raw_rows, expected_columns, required_columns=None) -> pd.DataFr
     candidates = []
     for index, row in enumerate(raw_rows[:50]):
         row_norm = {normalize_header(v) for v in row if clean_text(v)}
-        candidates.append((required_norm.issubset(row_norm), len(expected_norm & row_norm), index))
+        candidates.append((_has_required(required_norm, row_norm), len(expected_norm & row_norm), index))
     has_required, _, header_index = max(candidates, default=(False, 0, -1))
     if not has_required:
         raise InputFileError("Could not identify the table header. Required columns: " + ", ".join(required_columns or expected_columns))
@@ -135,7 +173,8 @@ def detect_existing_table(raw) -> pd.DataFrame:
     for index, row in enumerate(raw[:50]):
         values = [clean_text(v) for v in row if clean_text(v)]
         normalized = {normalize_header(v) for v in values}
-        score = len(values) + (1000 if "ee id" in normalized or "employee id" in normalized else 0)
+        preferred = {"ee id", "employee id", *_COMBINED_NORM}
+        score = len(values) + (1000 if normalized & preferred else 0)
         if score > best_score:
             best_index, best_score = index, score
     if best_index < 0:
@@ -146,6 +185,22 @@ def detect_existing_table(raw) -> pd.DataFrame:
 def require_columns(frame: pd.DataFrame, columns) -> pd.DataFrame:
     lookup = {normalize_header(c): c for c in frame.columns}
     missing = [c for c in columns if normalize_header(c) not in lookup]
+    combined = next((lookup[c] for c in _COMBINED_NORM if c in lookup), None)
+    derived = [c for c in missing if normalize_header(c) in _ID_NORM] if combined else []
+    if derived:
+        # e.g. no "EE ID" but "Employee Number & Name" = "123456 - SMITH,JOHN": add "EE ID" = 123456
+        # just before it; the original column is kept unchanged.
+        attrs = dict(frame.attrs)
+        frame = frame.copy()
+        position = list(frame.columns).index(combined)
+        for column in derived:
+            frame.insert(position, column, frame[combined].map(employee_key))
+            position += 1
+        frame.attrs.update(attrs)
+        frame.attrs["id_notes"] = [f"{', '.join(derived)} taken from the first digits of '{combined}' "
+                                   "(the file has no separate ID column)."]
+        lookup = {normalize_header(c): c for c in frame.columns}
+        missing = [c for c in columns if normalize_header(c) not in lookup]
     if missing:
         raise InputFileError("Missing required column(s): " + ", ".join(missing))
     renamed = frame.rename(columns={lookup[normalize_header(c)]: c for c in columns})
@@ -156,3 +211,17 @@ def require_columns(frame: pd.DataFrame, columns) -> pd.DataFrame:
 def read_table(uploaded_file, expected_columns, required_columns) -> pd.DataFrame:
     """read_raw + locate_table + require_columns, the standard audit-source read."""
     return require_columns(locate_table(read_raw(uploaded_file), expected_columns, required_columns), required_columns)
+
+
+def prepare_upload(upload: MemoryUpload) -> MemoryUpload:
+    """Convert an Excel upload once, right away (no-op for CSV or already-converted files).
+
+    A file that cannot be parsed is left as-is, so the same error is reported where it
+    always was (column pickers / run).
+    """
+    if upload is not None and upload.is_excel() and upload._rows is None:
+        try:
+            read_raw(upload)
+        except InputFileError:
+            pass
+    return upload

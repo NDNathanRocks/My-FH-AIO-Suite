@@ -38,8 +38,18 @@ def contains(series: pd.Series, text: str) -> pd.Series:
     return series.fillna("").astype(str).str.contains(text, case=False, regex=False)
 
 
+# "123456 - SMITH,JOHN" (an "Employee Number & Name" column): the ID is the leading digits
+# before the dash. A name must follow, so plain IDs and values like "123-4" are untouched.
+_ID_WITH_NAME_RE = re.compile(r"^(\d+)\s*[-\u2013\u2014]\s*[^\d\s-]")
+
+
 def employee_key(value) -> str:
-    return re.sub(r"\.0$", "", clean_text(value))
+    text = clean_text(value)
+    if "-" in text or "\u2013" in text or "\u2014" in text:
+        match = _ID_WITH_NAME_RE.match(text)
+        if match:
+            return match.group(1)
+    return re.sub(r"\.0$", "", text)
 
 
 def time_to_minutes(value):

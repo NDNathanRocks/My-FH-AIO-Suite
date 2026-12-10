@@ -135,7 +135,9 @@ def test_download_all_zip_and_detailed_report():
     when = datetime(2026, 12, 9, 14, 30)
     with zipfile.ZipFile(io.BytesIO(all_results_zip(runs, when))) as zf:
         names = sorted(zf.namelist())
-    assert len([n for n in names if n.endswith(".xlsx")]) == 2
+    # 2 audit workbooks + the Unprocessed TORs Managers split (no portfolio here, so no PCs / Sustainment split)
+    assert len([n for n in names if n.endswith(".xlsx")]) == 3
+    assert any(n.startswith("[SUS] Audit - Unprocessed TORs - Managers ") for n in names)
     assert "Audit run report 2026-12-09 1430.csv" in names
     rows = list(csv.reader(io.StringIO(run_report_csv(runs, when).decode("utf-8-sig"))))
     summary = {r[0]: r[1] for r in rows if len(r) == 2}

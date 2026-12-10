@@ -76,6 +76,18 @@ def coordinators_and_leaders(coordinator_values) -> tuple[list[str], list[str]]:
     return unique_casefold(coordinators), unique_casefold(leaders)
 
 
+def pc_email_mask(frame) -> pd.Series:
+    """Rows a PC email may include: a real Portfolio Email (not the help line) and a coordinator
+    that is not blank or Sustainment Team."""
+    if "Portfolio Email" not in frame or "Coordinator Name" not in frame:
+        raise ValueError("The audit result is missing Portfolio Email or Coordinator Name.")
+    eligible_by_row = [any(e.casefold() != HELP_EMAIL.casefold() for e in extract_emails(value))
+                       for value in frame["Portfolio Email"]]
+    coordinator_clean = frame["Coordinator Name"].map(coordinator_name).str.casefold()
+    coordinator_not_excluded = frame["Coordinator Name"].map(clean_text).ne("") & coordinator_clean.ne("sustainment team")
+    return pd.Series(eligible_by_row, index=frame.index) & coordinator_not_excluded
+
+
 def email_details(frame, mode: str = "pc"):
     """Return (to, cc, attachment rows) following the standard recipient rules.
 
@@ -90,13 +102,7 @@ def email_details(frame, mode: str = "pc"):
         rows = frame.loc[mask]
         to_values, leaders = coordinators_and_leaders(rows["Coordinator Name"])
         return to_values, unique_casefold([HELP_EMAIL] + leaders), rows.copy().reset_index(drop=True)
-    if "Portfolio Email" not in frame or "Coordinator Name" not in frame:
-        raise ValueError("The audit result is missing Portfolio Email or Coordinator Name.")
-    eligible_by_row = [any(e.casefold() != HELP_EMAIL.casefold() for e in extract_emails(value))
-                       for value in frame["Portfolio Email"]]
-    coordinator_clean = frame["Coordinator Name"].map(coordinator_name).str.casefold()
-    coordinator_not_excluded = frame["Coordinator Name"].map(clean_text).ne("") & coordinator_clean.ne("sustainment team")
-    mask = pd.Series(eligible_by_row, index=frame.index) & coordinator_not_excluded
+    mask = pc_email_mask(frame)
     # Only people whose rows are in the attachment are emailed (Sustainment/blank-coordinator rows'
     # portfolio emails used to be added to To even though their rows were left out).
     to_values = unique_casefold(e for value in frame.loc[mask, "Portfolio Email"] for e in extract_emails(value)
@@ -197,8 +203,8 @@ def audit_email(audit, frame, mode: str = "pc", today=None):
     return to_values, cc_values, attachment_frame, notes
 
 
-def create_outlook_draft(audit, frame, mode: str = "pc") -> int:
-    to_values, cc_values, attachment_frame, _notes = audit_email(audit, frame, mode)
+def create_outlook_draft(audit, frame, mode: str = "pc", today=None) -> int:
+    to_values, cc_values, attachment_frame, _notes = audit_email(audit, frame, mode, today)
     if not to_values:
         raise ValueError("No eligible coordinator recipients were found." if mode == "coordinators"
                          else "No eligible Portfolio Email recipients were found.")

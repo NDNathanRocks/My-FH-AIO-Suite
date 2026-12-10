@@ -67,7 +67,9 @@ TIME_SUMMARY_REQUIRED = ("EE ID", "Actual Total Hrs (Include Corrections)", "Pay
 
 DATE_COLUMN_ALIASES = ("Start Date Time", "Shift Date Time", "Start Date", "Shift Date",
                        "Date", "Work Date", "Workdate")
-EMPLOYEE_ID_ALIASES = ("EE ID", "Employee ID", "EmployeeNumber", "Employee Number")
+# Columns holding "ID - LAST,FIRST" (e.g. "123456 - SMITH,JOHN"); employee_key() takes the leading ID.
+COMBINED_ID_COLUMNS = ("Employee Number & Name", "Employee Number and Name", "Employee Number & Employee Name")
+EMPLOYEE_ID_ALIASES = ("EE ID", "Employee ID", "EmployeeNumber", "Employee Number", *COMBINED_ID_COLUMNS)
 NO_DATE_OPTION = "No date column - use EE ID-only fallback"
 
 # Outlook draft attachments are written here and deleted as soon as Outlook has

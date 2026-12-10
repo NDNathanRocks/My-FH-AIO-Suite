@@ -1,10 +1,12 @@
 """Streamlit helpers shared by every page: upload cache, styles, result widgets."""
 from __future__ import annotations
 
+import contextlib
+
 import streamlit as st
 
 from .. import downloads
-from ..common.files import InputFileError, MemoryUpload, validate_upload
+from ..common.files import InputFileError, MemoryUpload, prepare_upload, validate_upload
 from ..portfolio import prepare_schedule_audit, prepare_supervisor_portfolio
 
 CSS = """
@@ -38,8 +40,14 @@ def hero(title: str, subtitle: str):
 def cache_upload(cache_key: str, uploaded_file) -> MemoryUpload | None:
     cache = st.session_state.setdefault("upload_cache", {})
     if uploaded_file is not None:
-        cache[cache_key] = validate_upload(uploaded_file.name, uploaded_file.getvalue())
+        upload = validate_upload(uploaded_file.name, uploaded_file.getvalue())
+        current = cache.get(cache_key)
+        # Keep the existing snapshot (and its once-converted Excel rows) while the same file stays in the box.
+        if not (isinstance(current, MemoryUpload) and current == upload):
+            with st.spinner(f"Converting {upload.name} for fast processing…") if upload.is_excel() else contextlib.nullcontext():
+                cache[cache_key] = prepare_upload(upload)
     return cache.get(cache_key)
+
 
 
 def cached_upload(cache_key: str) -> MemoryUpload | None:
@@ -80,7 +88,7 @@ def save_finder_settings(settings: downloads.FinderSettings) -> None:
 
 def _load_download(cache_key: str, candidate: downloads.Candidate) -> MemoryUpload | None:
     try:
-        upload = validate_upload(candidate.name, candidate.path.read_bytes())
+        upload = prepare_upload(validate_upload(candidate.name, candidate.path.read_bytes()))
     except (OSError, InputFileError) as exc:
         st.warning(f"Could not read {candidate.name} from Downloads: {exc}")
         return None
@@ -138,9 +146,9 @@ def _auto_find(cache_key: str, saved: MemoryUpload | None) -> MemoryUpload | Non
         st.caption("Auto-find is off for this export: set the file name start with ⚙ Auto-find.")
         return saved
     folder = downloads.folder_of(settings)
-    matches = downloads.find_matches(folder, prefix, settings.max_age_days)
+    matches = downloads.find_matches(folder, prefix, settings.max_age_days, today_only=settings.today_only)
     if not matches:
-        age = f" from the last {settings.max_age_days} day(s)" if settings.max_age_days > 0 else ""
+        age = downloads.age_limit_text(settings)
         st.caption(f"No '{prefix}…' file in {folder}{age}. Export it, then press R to refresh, or upload it here.")
         return saved
     labels = [f"{c.name}  ·  {downloads.describe_age(c.modified)}" for c in matches]
@@ -198,10 +206,15 @@ def finder_settings_panel() -> None:
         enabled = st.toggle("Auto-find downloaded exports", value=settings.enabled, key="finder_enabled")
         folder = st.text_input("Downloads folder", value=settings.folder, placeholder=str(downloads.default_downloads_folder()),
                                key="finder_folder", help="Leave empty to use your Downloads folder.")
+        today_only = st.toggle("Only today's exports", value=settings.today_only, key="finder_today_only",
+                               help="Only files downloaded today (since midnight). Overrides the day limit below.")
         days = st.number_input("Only files downloaded in the last N days (0 = any age)", min_value=0, max_value=365,
-                               value=settings.max_age_days, step=1, key="finder_days")
+                               value=settings.max_age_days, step=1, key="finder_days", disabled=today_only,
+                               help="A rolling window counted back from now: 1 = the last 24 hours (can include "
+                                    "yesterday's files). Use 'Only today's exports' for today only.")
         if st.button("Save auto-find settings", key="finder_save"):
             settings.enabled, settings.folder, settings.max_age_days = enabled, folder.strip(), int(days)
+            settings.today_only = bool(today_only)
             save_finder_settings(settings)
             for key in [k for k, v in _origins().items() if v.startswith("downloads|")]:
                 _origins().pop(key, None)
@@ -214,13 +227,14 @@ def finder_settings_panel() -> None:
 
 # Parsed reference tables are cached in memory for an hour at most.
 @st.cache_data(show_spinner=False, max_entries=6, ttl=3600)
-def schedule_audit_table(name: str, data: bytes):
-    return prepare_schedule_audit(MemoryUpload(name, data))
+def schedule_audit_table(name: str, data: bytes, _upload: MemoryUpload | None = None):
+    # ``_upload`` is not hashed; it lets an already-converted Excel file skip a second parse.
+    return prepare_schedule_audit(_upload or MemoryUpload(name, data))
 
 
 @st.cache_data(show_spinner=False, max_entries=6, ttl=3600)
-def supervisor_table(name: str, data: bytes):
-    return prepare_supervisor_portfolio(MemoryUpload(name, data))
+def supervisor_table(name: str, data: bytes, _upload: MemoryUpload | None = None):
+    return prepare_supervisor_portfolio(_upload or MemoryUpload(name, data))
 
 
 def counts_row(items: list[tuple[str, int | str]]):

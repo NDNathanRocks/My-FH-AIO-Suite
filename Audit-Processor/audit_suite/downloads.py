@@ -42,7 +42,8 @@ _PARTIAL_SUFFIXES = (".crdownload", ".part", ".partial", ".tmp", ".download")
 class FinderSettings:
     folder: str = ""
     enabled: bool = True
-    max_age_days: int = 7
+    max_age_days: int = 7   # rolling window: 1 = the last 24 hours, not "today"
+    today_only: bool = False  # only files downloaded today (since midnight); overrides max_age_days
     prefixes: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_PREFIXES))
 
     def prefix_for(self, slot: str) -> str:
@@ -94,6 +95,7 @@ def load_settings(path: Path | None = None) -> FinderSettings:
     if isinstance(data, dict):
         settings.folder = str(data.get("folder") or "")
         settings.enabled = bool(data.get("enabled", True))
+        settings.today_only = bool(data.get("today_only", False))
         try:
             settings.max_age_days = max(0, int(data.get("max_age_days", settings.max_age_days)))
         except (TypeError, ValueError):
@@ -140,16 +142,20 @@ def matches_prefix(file_name: str, prefix: str) -> bool:
 
 
 def find_matches(folder: Path, prefix: str, max_age_days: int = 7, now: datetime | None = None,
-                 limit: int = 8, types=UPLOAD_TYPES) -> list[Candidate]:
+                 limit: int = 8, types=UPLOAD_TYPES, today_only: bool = False) -> list[Candidate]:
     """Matching export files in ``folder`` (not subfolders), newest first.
 
-    ``max_age_days`` <= 0 means no age limit. Unfinished browser downloads,
+    ``max_age_days`` <= 0 means no age limit; it is a rolling window (1 = last 24 hours).
+    ``today_only`` keeps only files modified since midnight today and ignores ``max_age_days``. Unfinished browser downloads,
     Office lock files (``~$...``) and empty files are ignored.
     """
     if not _norm(prefix):
         return []
     now = now or datetime.now()
-    oldest = now - timedelta(days=max_age_days) if max_age_days > 0 else None
+    if today_only:
+        oldest = datetime.combine(now.date(), datetime.min.time())
+    else:
+        oldest = now - timedelta(days=max_age_days) if max_age_days > 0 else None
     found: list[Candidate] = []
     try:
         entries = list(os.scandir(folder))
@@ -186,3 +192,10 @@ def describe_age(modified: datetime, now: datetime | None = None) -> str:
     if days == 1:
         return f"yesterday {clock}"
     return f"{modified.strftime('%b')} {modified.day} {clock}"
+
+
+def age_limit_text(settings: FinderSettings) -> str:
+    """Human description of the active age limit, for captions."""
+    if settings.today_only:
+        return " downloaded today"
+    return f" from the last {settings.max_age_days} day(s)" if settings.max_age_days > 0 else ""

@@ -4,7 +4,6 @@ from datetime import date
 
 import openpyxl
 import pandas as pd
-import pytest
 
 from audit_suite import outlook_drafts
 from audit_suite.audits import AUDITS
@@ -49,7 +48,7 @@ def test_no_start_date_column_is_reported():
 def test_audit_workbook_is_not_filtered_only_the_email(outlook):  # noqa: F811
     frame = tors()
     frame.attrs["cutoff_date"] = date(2026, 12, 6)
-    count = outlook_drafts.create_outlook_draft(AUDITS["unprocessed_tors"], frame)
+    count = outlook_drafts.create_outlook_draft(AUDITS["unprocessed_tors"], frame, today=TODAY)  # pinned: was date-dependent
     ws = openpyxl.load_workbook(io.BytesIO(outlook[0].attachments[0])).active
     values = [[c.value for c in row] for row in ws.iter_rows()]
     header = next(i for i, row in enumerate(values) if "Subtype Name" in row)

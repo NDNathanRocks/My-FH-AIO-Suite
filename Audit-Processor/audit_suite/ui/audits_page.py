@@ -17,7 +17,7 @@ from ..config import (DATE_COLUMN_ALIASES, EMPLOYEE_DETAILS_URL, EMPLOYEE_ID_ALI
                       SCHEDULE_AUDIT_URL, SUPERVISOR_PORTFOLIO_URL)
 from ..outlook_drafts import (RECIPIENT_MODES, audit_email, combined_email, create_combined_draft,
                               create_leave_employee_draft, create_outlook_draft, leave_employee_email)
-from ..common.files import InputFileError, validate_upload
+from ..common.files import InputFileError, prepare_upload, validate_upload
 from .common import (apply_styles, cached_upload, clear_uploaded_data, counts_row, finder_settings_panel, hero,
                      schedule_audit_table, supervisor_table, upload_widget)
 
@@ -25,13 +25,14 @@ STATUS_ICON = {"success": "✅", "warning": "⚠️", "failed": "❌"}
 
 
 @st.cache_data(show_spinner=False, max_entries=8, ttl=3600)
-def _existing_table(name: str, data: bytes):
+def _existing_table(name: str, data: bytes, _upload=None):
     from ..common.files import MemoryUpload
-    return detect_existing_table(read_raw(MemoryUpload(name, data)))
+    # ``_upload`` (not hashed) reuses an Excel file's once-converted rows instead of parsing it again.
+    return detect_existing_table(read_raw(_upload or MemoryUpload(name, data)))
 
 
 def read_existing_table(upload):
-    return _existing_table(upload.name, upload.getvalue())
+    return _existing_table(upload.name, upload.getvalue(), upload)
 
 
 def selected_audit_keys():
@@ -158,6 +159,11 @@ def _result_card(run):
     result = run.result
     # Actions first, so they are always reachable even on very large results.
     st.download_button("Download full Excel audit file", run.payload, run.filename, XLSX_MIME, key=f"download_{run.key}", width="stretch")
+    if run.extra_files:  # Unprocessed TORs: PCs / Managers / Sustainment reference files (full file above is unchanged)
+        st.caption("Split files for reference and stats (also in the Download all ZIP). Details in the run notes.")
+        for col, (label, name, data, rows) in zip(st.columns(len(run.extra_files)), run.extra_files):
+            col.download_button(f"⬇ {label} ({rows:,} row{'s' if rows != 1 else ''})", data, name, XLSX_MIME,
+                                key=f"download_{run.key}_{label}", width="stretch")
     # Portfolio-wide draft (the leave cascade also has per-employee drafts below; only Hours Mismatched rows are emailed).
     if (audit is not None and audit.email_subject
             and all(c in result.columns for c in ("Portfolio Email", "Coordinator Name"))):
@@ -169,7 +175,8 @@ def _result_card(run):
                 st.error(str(exc))
         _recipient_preview(result, mode, audit)
     if run.notes:
-        with st.expander(f"Run notes ({len(run.notes)})", expanded=run.status == "warning"):
+        # Collapsed by default (owner request) so several long result cards stay easy to scroll.
+        with st.expander(f"Run notes ({len(run.notes)})", expanded=False):
             for note in run.notes[:NOTES_SHOWN]:
                 st.write("• " + note)
             if len(run.notes) > NOTES_SHOWN:
@@ -341,8 +348,8 @@ def _portfolio_file_uploader():
             continue
         file_id = _file_id(memory)
         in_box.add(file_id)
-        if file_id not in removed:
-            files.setdefault(file_id, memory)
+        if file_id not in removed and file_id not in files:
+            files[file_id] = prepare_upload(memory)  # Excel converted once; the loaded copy is kept
     removed &= in_box
     if not files:
         return
@@ -517,7 +524,7 @@ def _run_queue(config):
             if not sa or not sp:
                 raise ValueError("Schedule Audit or Supervisor-Portfolio report is missing. Return to Step 2.")
             status.write("Reading Schedule Audit and Supervisor-Portfolio report…")
-            schedule_audit, supervisor = schedule_audit_table(sa.name, sa.data), supervisor_table(sp.name, sp.data)
+            schedule_audit, supervisor = schedule_audit_table(sa.name, sa.data, sa), supervisor_table(sp.name, sp.data, sp)
         except Exception as exc:
             portfolio_error = f"Portfolio reference files could not be read: {exc}"
             status.write(f"❌ {portfolio_error}")
