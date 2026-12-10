@@ -128,3 +128,35 @@ def test_bodies_render_as_paragraphs(key, phrase):
     frame = pd.DataFrame({"Accrual Code": []})
     body = outlook_drafts.email_body_for(AUDITS[key], frame)
     assert body.startswith("<p>Hello,</p>") and phrase in body and "\n" not in body
+
+
+def _headers(data):
+    ws = openpyxl.load_workbook(io.BytesIO(data))["Audit Results"]
+    return [c.value for row in ws.iter_rows() for c in row if c.value is not None]
+
+
+def test_email_attachments_drop_match_columns_but_download_keeps_them(outlook):
+    """Owner request (Dec 2026): 'Matched WFM Dept Path' / 'Portfolio Match Note' are left out of
+    every email attachment (single, combined, leave employee); downloads keep them."""
+    audit = AUDITS["unprocessed_tors"]
+    frame = pd.DataFrame({"EE ID": ["1", "2"], "Status": ["Pending"] * 2})
+    result = audit.processor(frame)
+    result["Portfolio Email"], result["Coordinator Name"] = "a@x.org", "VCY - A B"
+    result["Matched WFM Dept Path"], result["Portfolio Match Note"] = "FH/Site A/Unit 2", "Matched on dept path"
+    hidden = set(outlook_drafts.EMAIL_HIDDEN_COLUMNS)
+
+    outlook_drafts.create_outlook_draft(audit, result)
+    single = set(_headers(outlook[0].attachments[0]))
+    assert "EE ID" in single and not hidden & single
+
+    email = outlook_drafts.combined_email([(audit, result)])
+    combined = set(_headers(email["attachments"][0][1]))
+    assert "EE ID" in combined and not hidden & combined
+
+    leave = result.assign(**{"Leave Type": "Vacation", "Start Date": "01/12/2026", "First Name": "A", "Last Name": "B"})
+    outlook_drafts.create_leave_employee_draft(audit, leave, "e@x.org")
+    assert not hidden & set(_headers(outlook[-1].attachments[0]))
+
+    download = set(_headers(outlook_drafts.audit_workbook_bytes(result, audit.name, audit.source_name)))
+    assert hidden <= download
+    assert list(result.columns)[-2:] == ["Matched WFM Dept Path", "Portfolio Match Note"]  # input frame untouched

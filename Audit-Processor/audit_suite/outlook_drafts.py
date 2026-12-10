@@ -25,6 +25,16 @@ RECIPIENT_MODES = {"pc": "Portfolio contacts (PCs)", "coordinators": "Coordinato
 NO_PORTFOLIO = "No Matched Portfolio"
 
 
+# Internal reference columns: kept in the downloadable workbooks, never sent to email recipients.
+EMAIL_HIDDEN_COLUMNS = ("Matched WFM Dept Path", "Portfolio Match Note")
+
+
+def attachment_bytes(frame, audit) -> bytes:
+    """Workbook for an email attachment: the audit rows without EMAIL_HIDDEN_COLUMNS."""
+    return audit_workbook_bytes(frame.drop(columns=list(EMAIL_HIDDEN_COLUMNS), errors="ignore"),
+                                audit.name, audit.source_name)
+
+
 def extract_emails(value) -> list[str]:
     """Extract real email patterns, ignoring labels and handling space-separated addresses."""
     return [match.group(0) for match in EMAIL_RE.finditer(clean_text(value))]
@@ -153,9 +163,9 @@ def _create_draft(subject, to, cc, body_html, attachments):
     pythoncom, client = _outlook()
     folder = temp_dir()
     paths = []
-    for attachment_name, attachment_bytes in attachments:
+    for attachment_name, attachment_data in attachments:
         path = folder / attachment_name
-        path.write_bytes(attachment_bytes)
+        path.write_bytes(attachment_data)
         paths.append(path)
     pythoncom.CoInitialize()
     try:
@@ -208,7 +218,7 @@ def create_outlook_draft(audit, frame, mode: str = "pc", today=None) -> int:
         raise ValueError("No rows remain for the email attachment after exclusions.")
     name = f"Audit - {safe_filename(audit.name)} {date.today():{DATE_FMT}}.xlsx"
     _create_draft(audit.email_subject, "; ".join(to_values), "; ".join(cc_values), email_body_for(audit, attachment_frame, frame),
-                  [(name, audit_workbook_bytes(attachment_frame, audit.name, audit.source_name))])
+                  [(name, attachment_bytes(attachment_frame, audit))])
     return len(attachment_frame)
 
 
@@ -231,7 +241,7 @@ def combined_email(items, mode: str = "pc", today=None) -> dict:
         name, n = f"Audit - {safe_filename(audit.name)} {date.today():{DATE_FMT}}", 2
         while any(a.casefold() == f"{name}.xlsx".casefold() for a, _b in attachments):  # same-named files
             name, n = f"Audit - {safe_filename(audit.name)} ({n}) {date.today():{DATE_FMT}}", n + 1
-        attachments.append((f"{name}.xlsx", audit_workbook_bytes(rows, audit.name, audit.source_name)))
+        attachments.append((f"{name}.xlsx", attachment_bytes(rows, audit)))
         body = email_body_for(audit, rows, frame)
         body = re.sub(r"^\s*<p>\s*Hello,?\s*</p>", "", body, flags=re.I)  # one greeting for the whole email
         sections.append(f"<p><strong><u>{html.escape(audit.name)}</u></strong> ({len(rows):,} row{'s' if len(rows) != 1 else ''})</p>{body}")
@@ -288,5 +298,5 @@ def create_leave_employee_draft(audit, selected_rows, employee_email, mode: str 
     subject, body, portfolio_emails = leave_employee_email(selected_rows, mode)
     name = f"Audit - {safe_filename(audit.name)} selected rows {date.today():{DATE_FMT}}.xlsx"
     _create_draft(subject, clean_text(employee_email), "; ".join(unique_casefold([HELP_EMAIL] + portfolio_emails)), body,
-                  [(name, audit_workbook_bytes(selected_rows, audit.name, audit.source_name))])
+                  [(name, attachment_bytes(selected_rows, audit))])
     return len(selected_rows)
